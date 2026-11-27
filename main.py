@@ -291,7 +291,19 @@ class LightsAndCameraService:
 
         labels = [predictions[cam].label for cam in assessments]
         ml_label = self.engine.consensus_label(labels)
-        ml_confidence = sum(predictions[cam].confidence for cam in assessments) / len(assessments)
+        # Rule-based fallbacks carry no model certainty; averaging them in would
+        # report a fake 1.0 confidence while the model is still bootstrapping.
+        model_predictions = [p for p in predictions.values() if p.source == "model"]
+        ml_confidence = (
+            sum(p.confidence for p in model_predictions) / len(model_predictions)
+            if model_predictions
+            else 0.0
+        )
+        ml_source = (
+            "fallback"
+            if not model_predictions
+            else ("model" if len(model_predictions) == len(predictions) else "mixed")
+        )
         fault = self.safety.fault_status()
         if verification_faults:
             fault = {
@@ -327,6 +339,7 @@ class LightsAndCameraService:
             "outdoor_overcast": outdoor.is_overcast,
             "ml_prediction": ml_label,
             "ml_confidence": round(ml_confidence, 4),
+            "ml_source": ml_source,
             "is_dark": any(a.is_dark for a in assessments.values()),
             "consensus_dark": self.engine.consensus_dark(list(assessments.values())),
             "is_occluded": any(a.is_occluded for a in assessments.values()),

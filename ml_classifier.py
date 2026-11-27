@@ -143,6 +143,7 @@ class DarknessClassifier:
                     m.get("trained_at", 0.0) for m in models.values() if isinstance(m, dict)
                 ]
                 self._last_retrain = max(trained) if trained else 0.0
+                self._last_attempt = self._last_retrain
                 print(f"[ML] Loaded {len(models)} camera model(s) from {self.model_path}")
         except Exception as exc:  # corrupt pickle, version mismatch, ...
             print(f"[ML] Failed to load model bundle: {exc}")
@@ -431,7 +432,7 @@ class DarknessClassifier:
             last_attempt = self._last_attempt
         now = time.time()
         missing = any(cam not in self._models for cam in self.camera_ids)
-        if not forced and not missing and (now - last_trained) < self.retrain_interval_seconds:
+        if not forced and not missing and (now - last_attempt) < self.retrain_interval_seconds:
             return None
         if not forced and missing and (now - last_attempt) < 600.0:
             # Below the minimum sample count: retrying even once a minute would just
