@@ -230,25 +230,43 @@ class TrainingStore:
         days: float = 30.0,
         max_rows: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """Oldest-first rows for one camera, using the effective (manual-aware) label."""
+        """Oldest-first rows for one camera, using the effective (manual-aware) label.
+
+        When ``max_rows`` is set the downsampling happens in SQL so the full window is
+        never pulled into Python memory.
+        """
         cutoff = time.time() - days * 86400.0
-        sql = (
-            "SELECT * FROM samples WHERE camera_id = ? AND timestamp >= ? "
-            "AND effective_label IS NOT NULL ORDER BY timestamp ASC"
+        where = (
+            "FROM samples WHERE camera_id = ? AND timestamp >= ? "
+            "AND effective_label IS NOT NULL"
         )
+        params: tuple = (camera_id, cutoff)
         with self._lock:
             conn = self._connect()
             try:
-                rows = conn.execute(sql, (camera_id, cutoff)).fetchall()
+                if max_rows is None:
+                    rows = conn.execute(
+                        f"SELECT * {where} ORDER BY timestamp ASC", params
+                    ).fetchall()
+                else:
+                    total = conn.execute(f"SELECT COUNT(*) {where}", params).fetchone()[0]
+                    if total > max_rows:
+                        # Stride inside SQLite: 30 days at 1 Hz is millions of rows and
+                        # materialising them all just to subsample would cost gigabytes.
+                        step = max(1, int(total) // int(max_rows))
+                        rows = conn.execute(
+                            f"SELECT * {where} AND (rowid % ?) = 0 "
+                            "ORDER BY timestamp ASC LIMIT ?",
+                            (*params, step, max_rows),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            f"SELECT * {where} ORDER BY timestamp ASC", params
+                        ).fetchall()
             finally:
                 conn.close()
 
-        records = [dict(row) for row in rows]
-        if max_rows is not None and len(records) > max_rows:
-            # Uniform downsample keeps the day/night spread while capping train time.
-            step = len(records) / float(max_rows)
-            records = [records[int(i * step)] for i in range(max_rows)]
-        return records
+        return [dict(row) for row in rows]
 
     def sample_count(self, camera_id: str, days: float = 30.0) -> int:
         cutoff = time.time() - days * 86400.0

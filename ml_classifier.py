@@ -53,8 +53,10 @@ class Prediction:
 def _make_estimator(n_samples: int):
     """Pick the GBDT variant that fits the current dataset size.
 
-    Wrapped in a median imputer because the plain ``GradientBoostingClassifier``
-    rejects NaNs and the Enphase/sun sensors are occasionally unavailable.
+    The plain ``GradientBoostingClassifier`` rejects NaNs and the Enphase/sun sensors
+    are occasionally unavailable, so it gets a median imputer. The histogram variant
+    handles missing values natively (better than imputing PV with a daytime median), so
+    it is left un-imputed.
     """
     from sklearn.impute import SimpleImputer
     from sklearn.pipeline import Pipeline
@@ -66,11 +68,13 @@ def _make_estimator(n_samples: int):
             max_iter=150,
             learning_rate=0.08,
             max_leaf_nodes=15,
-            min_samples_leaf=20,
+            min_samples_leaf=5,
             l2_regularization=1.0,
             early_stopping=False,
             random_state=42,
         )
+        # Native NaN routing stays intact; sparse manual corrections remain learnable.
+        return Pipeline([("model", model)])
     else:
         from sklearn.ensemble import GradientBoostingClassifier
 
@@ -121,6 +125,11 @@ class DarknessClassifier:
         self._last_retrain = 0.0
         self._last_attempt = 0.0
         self._force_retrain = False
+        # Per-camera schedule so one camera below the sample minimum cannot force the
+        # healthy cameras to refit every ten minutes.
+        self._camera_trained_at: Dict[str, float] = {}
+        self._camera_attempt_at: Dict[str, float] = {}
+        self._retrain_version = 0
         self.last_retrain_result: Dict[str, Any] = {}
         self._load_bundle()
 
@@ -144,6 +153,11 @@ class DarknessClassifier:
                 ]
                 self._last_retrain = max(trained) if trained else 0.0
                 self._last_attempt = self._last_retrain
+                self._camera_trained_at = {
+                    cam: float(entry.get("trained_at", 0.0))
+                    for cam, entry in models.items()
+                    if isinstance(entry, dict)
+                }
                 print(f"[ML] Loaded {len(models)} camera model(s) from {self.model_path}")
         except Exception as exc:  # corrupt pickle, version mismatch, ...
             print(f"[ML] Failed to load model bundle: {exc}")
@@ -299,6 +313,7 @@ class DarknessClassifier:
         ]
         with self._lock:
             self._force_retrain = True
+            self._retrain_version += 1
         return {"action": action, "label": label, "cameras": results}
 
     # ------------------------------------------------------------- training
@@ -318,12 +333,16 @@ class DarknessClassifier:
         balanced.sort(key=lambda r: r["timestamp"])
         return balanced
 
-    def retrain(self) -> Dict[str, Any]:
+    def retrain(self, camera_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         from sklearn.inspection import permutation_importance
+        from sklearn.metrics import balanced_accuracy_score
 
+        with self._lock:
+            version_at_start = self._retrain_version
         result: Dict[str, Any] = {}
         trained_any = False
-        for camera_id in self.camera_ids:
+        targets = list(camera_ids) if camera_ids is not None else list(self.camera_ids)
+        for camera_id in targets:
             rows = self.store.fetch_samples(
                 camera_id, days=self.retention_days, max_rows=self.max_train_samples
             )
@@ -333,6 +352,8 @@ class DarknessClassifier:
                     "samples": len(rows),
                     "reason": f"need {self.min_training_samples} samples",
                 }
+                with self._lock:
+                    self._camera_attempt_at[camera_id] = time.time()
                 continue
 
             # Chronological split: 1 Hz samples are autocorrelated, a random split leaks.
@@ -346,6 +367,8 @@ class DarknessClassifier:
                     "samples": len(rows),
                     "reason": "need at least two distinct labels",
                 }
+                with self._lock:
+                    self._camera_attempt_at[camera_id] = time.time()
                 continue
 
             x_train = np.asarray(
@@ -360,11 +383,19 @@ class DarknessClassifier:
 
             accuracy: Optional[float] = None
             importances: Dict[str, float] = {}
+            holdout_counts: Dict[str, int] = {}
             if len(y_hold) > 0:
-                accuracy = round(float(estimator.score(x_hold, y_hold)), 4)
+                # Balanced accuracy: a single-phase holdout (e.g. only nighttime rows)
+                # would otherwise report a meaningless 1.0.
+                accuracy = round(
+                    float(balanced_accuracy_score(y_hold, estimator.predict(x_hold))), 4
+                )
+                holdout_counts = {str(label): int((y_hold == label).sum()) for label in set(y_hold)}
                 if len(hold_rows) >= 30 and len(set(y_hold)) > 1:
-                    sample_x = x_hold[-1000:]
-                    sample_y = y_hold[-1000:]
+                    # Sample the whole holdout, not just its trailing stationary tail.
+                    count = min(1000, len(x_hold))
+                    index = np.linspace(0, len(x_hold) - 1, num=count).astype(int)
+                    sample_x, sample_y = x_hold[index], y_hold[index]
                     try:
                         perm = permutation_importance(
                             estimator,
@@ -389,11 +420,13 @@ class DarknessClassifier:
                 "sample_count": len(rows),
                 "train_rows": len(train_rows),
                 "accuracy": accuracy,
+                "holdout_label_counts": holdout_counts,
                 "estimator_name": estimator_name,
                 "feature_importances": importances,
             }
             with self._lock:
                 self._models[camera_id] = entry
+                self._camera_trained_at[camera_id] = trained_at
             self.store.record_model_meta(
                 camera_id=camera_id,
                 sample_count=len(rows),
@@ -407,6 +440,7 @@ class DarknessClassifier:
                 "trained": True,
                 "samples": len(rows),
                 "holdout_rows": len(hold_rows),
+                "holdout_label_counts": holdout_counts,
                 "accuracy": accuracy,
                 "estimator": estimator_name,
             }
@@ -417,33 +451,49 @@ class DarknessClassifier:
 
         if trained_any:
             self._save_bundle()
+        now = time.time()
         with self._lock:
-            self._force_retrain = False
-            self._last_attempt = time.time()
+            self._last_attempt = now
             if trained_any:
-                self._last_retrain = self._last_attempt
+                self._last_retrain = now
+            # A correction that arrived mid-fit must schedule another retrain.
+            if self._retrain_version == version_at_start:
+                self._force_retrain = False
         self.last_retrain_result = result
         return result
 
+    def _camera_due(self, camera_id: str, now: float) -> bool:
+        last = max(
+            self._camera_trained_at.get(camera_id, 0.0),
+            self._camera_attempt_at.get(camera_id, 0.0),
+        )
+        # Missing models (still below the sample minimum) retry every 10 minutes at
+        # most; loaded models refresh on the normal interval.
+        interval = (
+            self.retrain_interval_seconds
+            if camera_id in self._models
+            else min(600.0, self.retrain_interval_seconds)
+        )
+        return (now - last) >= interval
+
     def retrain_due(self, now: Optional[float] = None) -> bool:
-        """True when a retrain should run; does not touch the training table."""
+        """True when any camera needs a retrain; does not touch the training table."""
         now = time.time() if now is None else now
         with self._lock:
             forced = self._force_retrain
-            last_attempt = self._last_attempt
-        if forced:
-            return True
-        missing = any(cam not in self._models for cam in self.camera_ids)
-        if missing:
-            # Below the minimum sample count: retrying even once a minute would just
-            # rewrite the training table's hot path. Try again every ten minutes.
-            return (now - last_attempt) >= 600.0
-        return (now - last_attempt) >= self.retrain_interval_seconds
+            due = [cam for cam in self.camera_ids if self._camera_due(cam, now)]
+        return forced or bool(due)
 
     def retrain_if_due(self) -> Optional[Dict[str, Any]]:
         if not self.retrain_due():
             return None
-        return self.retrain()
+        with self._lock:
+            forced = self._force_retrain
+        if forced:
+            return self.retrain()
+        now = time.time()
+        due = [cam for cam in self.camera_ids if self._camera_due(cam, now)]
+        return self.retrain(due) if due else None
 
     def prune(self) -> int:
         return self.store.delete_old_samples(self.retention_days)

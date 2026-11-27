@@ -143,6 +143,7 @@ class LightsAndCameraService:
             morning_off_hour=sched_cfg.get("morning_off_hour", 6),
             morning_off_minute=sched_cfg.get("morning_off_minute", 15),
             entrance_rule=entrance_cfg.get("rule", "night_only"),
+            min_model_confidence=ml_cfg.get("min_prediction_confidence", 0.6),
         )
         self.state_refresh_seconds = float(engine_cfg.get("state_refresh_seconds", 5.0))
 

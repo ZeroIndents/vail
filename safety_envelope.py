@@ -164,6 +164,7 @@ class SafetyEnvelope:
         morning_off_hour: int = 6,
         morning_off_minute: int = 15,
         entrance_rule: str = "night_only",
+        min_model_confidence: float = 0.6,
     ):
         self.hass_url = hass_url.rstrip("/")
         self.headers = {
@@ -173,6 +174,7 @@ class SafetyEnvelope:
         self.session = requests.Session()
         self.occupancy_hold_seconds = float(occupancy_hold_seconds)
         self.entrance_rule = entrance_rule
+        self.min_model_confidence = float(min_model_confidence)
 
         self.evening_on_min = evening_on_hour * 60 + evening_on_minute
         self.morning_off_min = morning_off_hour * 60 + morning_off_minute
@@ -291,6 +293,16 @@ class SafetyEnvelope:
             if prediction is None:
                 prediction = predictions.get(assessment.camera_id)
             label = getattr(prediction, "label", prediction)
+            confidence = getattr(prediction, "confidence", None)
+            source = getattr(prediction, "source", None)
+            if (
+                label
+                and source == "model"
+                and isinstance(confidence, (int, float))
+                and confidence < self.min_model_confidence
+            ):
+                # An uncertain model vote must not outrank the measured luma state.
+                label = None
             if not label:
                 # No ML verdict (model + fallback both missing): use measured luma state.
                 label = "DARK" if assessment.is_dark else ("DIM" if assessment.is_dim else "BRIGHT")

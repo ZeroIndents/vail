@@ -41,6 +41,12 @@ def make_config(tmpdir):
     config["ml"]["model_path"] = os.path.join(tmpdir, "model.pkl")
     config["ml"]["db_path"] = os.path.join(tmpdir, "training.db")
     config["engine"]["min_command_cooldown_seconds"] = 0
+    # Pin the wall-clock schedule so the suite does not change behaviour after 17:30;
+    # the night tests use a NIGHT solar state instead.
+    config["schedule"]["evening_on_hour"] = 23
+    config["schedule"]["evening_on_minute"] = 59
+    config["schedule"]["morning_off_hour"] = 0
+    config["schedule"]["morning_off_minute"] = 0
     path = os.path.join(tmpdir, "config.yaml")
     with open(path, "w") as handle:
         yaml.safe_dump(config, handle)
@@ -329,6 +335,10 @@ class ActuatorTests(unittest.TestCase):
             },
             cooldown_seconds=0,
             post_verify_seconds=5,
+            evening_on_hour=23,
+            evening_on_minute=59,
+            morning_off_hour=0,
+            morning_off_minute=0,
         )
         self.session = self.FakeSession("off")
         self.safety.staircase.session = self.session
@@ -417,6 +427,10 @@ class PolicyTests(unittest.TestCase):
                 "staircase": {"entity_id": "switch.stairs", "name": "Stairs"},
                 "entrance": {"entity_id": "switch.entrance", "name": "Entrance"},
             },
+            evening_on_hour=23,
+            evening_on_minute=59,
+            morning_off_hour=0,
+            morning_off_minute=0,
         )
         self.safety.staircase.state = "off"
         self.safety.entrance.state = "off"
@@ -462,6 +476,15 @@ class PolicyTests(unittest.TestCase):
         decisions = self.safety.evaluate(states, {}, NOBODY, DAY)
         self.assertEqual(decisions["staircase"].desired_state, "on")
 
+    def test_low_confidence_predictions_yield_to_measurements(self):
+        states = {"a": self.assessment("a"), "b": self.assessment("b")}
+        predictions = {
+            "a": Prediction("a", "DARK", 0.4, "model"),
+            "b": Prediction("b", "DARK", 0.4, "model"),
+        }
+        decisions = self.safety.evaluate(states, predictions, NOBODY, DAY)
+        self.assertEqual(decisions["staircase"].desired_state, "off")
+
     def test_entrance_follow_rule(self):
         safety = SafetyEnvelope(
             "http://127.0.0.1:9",
@@ -471,6 +494,10 @@ class PolicyTests(unittest.TestCase):
                 "entrance": {"entity_id": "switch.entrance"},
             },
             entrance_rule="follow_staircase",
+            evening_on_hour=23,
+            evening_on_minute=59,
+            morning_off_hour=0,
+            morning_off_minute=0,
         )
         states = {"a": self.assessment("a", dark=True), "b": self.assessment("b", dark=True)}
         decisions = safety.evaluate(states, {}, NOBODY, DAY)
