@@ -58,7 +58,12 @@ class SolarAnchor:
             if resp.status_code == 200:
                 data = resp.json()
                 attrs = data.get("attributes", {})
-                sun_ok = True
+                # "unavailable"/"unknown" carry no attributes; treating that as
+                # night would light the building in daylight during an HA reload.
+                sun_ok = (
+                    data.get("state") not in ("unavailable", "unknown", "")
+                    and "elevation" in attrs
+                )
                 sun_elevation = float(attrs.get("elevation", -10.0))
                 sun_azimuth = float(attrs.get("azimuth", 0.0))
                 is_sun_below = data.get("state") == "below_horizon" or sun_elevation < 0.0

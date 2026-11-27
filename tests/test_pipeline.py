@@ -109,6 +109,15 @@ class StubService:
         self.service.shutdown()
 
 
+class ConfigTests(unittest.TestCase):
+    def test_frigate_timeout_is_numeric(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = make_config(tmp)
+            with open(path) as handle:
+                config = yaml.safe_load(handle)
+        self.assertIsInstance(config["frigate"]["timeout_seconds"], float)
+
+
 class PipelineTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -280,6 +289,30 @@ class ClassifierTests(unittest.TestCase):
             "POST", "/correct", json.dumps({"action": "nonsense"})
         )
         self.assertEqual(status, 400)
+
+
+class TelemetryTests(unittest.TestCase):
+    def test_flat_luma_uses_smoothed_value(self):
+        from mqtt_publisher import MQTTPublisher
+
+        assessment = CameraAssessment(
+            camera_id="DemoB",
+            name="Second floor",
+            mean_luma=0.25,
+            smoothed_luma=0.24,
+            window_luma=0.05,
+            ambient_luma=0.24,
+            light_index=0.4,
+            slope=0.0,
+            event="STABLE",
+            is_dark=False,
+            is_dim=True,
+            is_occluded=False,
+            baseline=0.6,
+            timestamp=time.time(),
+        )
+        flat = MQTTPublisher.camera_telemetry({"DemoB": assessment})["flat"]
+        self.assertEqual(flat["luma_demob"], 0.24)  # smoothed luma
 
 
 class PersonTrackerTests(unittest.TestCase):

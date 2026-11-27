@@ -48,6 +48,19 @@ class MQTTPublisher:
         if username and password:
             self.client.username_pw_set(username, password)
         self.connected = False
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+
+    def _on_connect(self, client, userdata, flags, rc, properties=None) -> None:
+        # paho v1 passes an int rc, v2 a ReasonCode object.
+        self.connected = bool(getattr(rc, "is_failure", False) is False and (
+            getattr(rc, "value", rc) == 0
+        ))
+
+    def _on_disconnect(self, client, userdata, *args) -> None:
+        # Broker restarts and network drops flip this, which lets main reconnect and
+        # republish discovery instead of believing the link is still up forever.
+        self.connected = False
 
     # ------------------------------------------------------------ connection
 
@@ -55,9 +68,12 @@ class MQTTPublisher:
         try:
             self.client.connect(self.broker, self.port, keepalive=60)
             self.client.loop_start()
-            self.connected = True
             time.sleep(0.3)
-            print(f"[MQTT] Connected to {self.broker}:{self.port}")
+            self.connected = bool(self.client.is_connected())
+            if self.connected:
+                print(f"[MQTT] Connected to {self.broker}:{self.port}")
+            else:
+                print("[MQTT] Broker did not accept the connection (check credentials)")
         except Exception as exc:
             print(f"[MQTT] Connection error: {exc}")
             self.connected = False
@@ -102,9 +118,11 @@ class MQTTPublisher:
             ("binary_sensor", "staircase_person_any", "Staircase Person Detected",
              "{{ 'ON' if value_json.person_present else 'OFF' }}",
              "mdi:motion-sensor", "occupancy"),
+            # No device_class: ON means "dark", and HA's "light" class would render
+            # that as "light detected".
             ("binary_sensor", "staircase_camera_dark", "Staircase Camera Dark",
              "{{ 'ON' if value_json.is_dark else 'OFF' }}",
-             "mdi:weather-night", "light"),
+             "mdi:weather-night", None),
             ("binary_sensor", "staircase_overhead_occlusion", "Staircase Overhead Sun Occlusion",
              "{{ 'ON' if value_json.is_occluded else 'OFF' }}",
              "mdi:weather-sunny-alert", None),

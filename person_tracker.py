@@ -59,7 +59,7 @@ class PersonTracker:
         try:
             resp = self.session.get(
                 f"{self.api_url}/api/events",
-                params={"camera": camera_id, "label": "person", **params},
+                params={"cameras": camera_id, "labels": "person", **params},
                 timeout=self.timeout,
             )
             if resp.status_code != 200:

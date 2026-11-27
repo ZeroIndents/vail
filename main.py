@@ -31,7 +31,7 @@ from camera_reader import CameraReader
 from correction_server import CorrectionServer
 from light_index_engine import LightIndexEngine
 from ml_classifier import DarknessClassifier
-from mqtt_publisher import MQTTPublisher
+from mqtt_publisher import MQTTPublisher, slug
 from outdoor_reference import OutdoorReference
 from person_tracker import PersonTracker
 from safety_envelope import SafetyEnvelope
@@ -52,6 +52,8 @@ class LightsAndCameraService:
         self._last_loop_log = 0.0
         self._last_state_refresh = 0.0
         self._last_mqtt_attempt = 0.0
+        self._mqtt_was_connected = False
+        self._last_sample_log = 0.0
         self._retrain_thread: Optional[threading.Thread] = None
 
         signal.signal(signal.SIGINT, self._handle_exit)
@@ -62,6 +64,9 @@ class LightsAndCameraService:
         engine_cfg = self.config.get("engine", {})
         ml_cfg = self.config.get("ml", {})
         sched_cfg = self.config.get("schedule", {})
+        # 1 Hz logging is 260k rows/day/camera; a 5 s cadence keeps the training table
+        # and its scans small without losing diurnal coverage.
+        self.sample_interval_seconds = float(ml_cfg.get("sample_interval_seconds", 5.0))
 
         # ---------------------------------------------------------- data sources
         self.camera_reader = CameraReader(
@@ -263,8 +268,10 @@ class LightsAndCameraService:
             for camera_id, assessment in assessments.items()
         }
         predictions = self.classifier.predict_all(features)
-        for camera_id, feature_vector in features.items():
-            self.classifier.log_sample(camera_id, feature_vector, solar)
+        if cycle_start - self._last_sample_log >= self.sample_interval_seconds:
+            self._last_sample_log = cycle_start
+            for camera_id, feature_vector in features.items():
+                self.classifier.log_sample(camera_id, feature_vector, solar)
 
         person = self.person_tracker.check_any_camera(self.safety.occupancy_hold_seconds)
         decisions = self.safety.evaluate(
@@ -380,12 +387,22 @@ class LightsAndCameraService:
         )
 
     def _maybe_reconnect_mqtt(self, now: float) -> None:
-        if not self.mqtt_enabled or self.mqtt.connected:
+        if not self.mqtt_enabled:
             return
+        if self.mqtt.connected:
+            if not self._mqtt_was_connected:
+                # Broker/HA came back (paho reconnects on its own): refresh discovery.
+                self._mqtt_was_connected = True
+                self.mqtt.publish_discovery(
+                    {cam: cfg.get("name", cam) for cam, cfg in self.cameras.items()}
+                )
+            return
+        self._mqtt_was_connected = False
         if now - self._last_mqtt_attempt < 30.0:
             return
         self._last_mqtt_attempt = now
         if self.mqtt.connect():
+            self._mqtt_was_connected = True
             self.mqtt.publish_discovery(
                 {cam: cfg.get("name", cam) for cam, cfg in self.cameras.items()}
             )
@@ -433,6 +450,8 @@ class LightsAndCameraService:
                 "actuation": {},
                 "dry_run": dry_run,
             }
+            for camera_id, cfg in self.cameras.items():
+                payload[f"luma_{slug(cfg.get('camera_id', camera_id))}"] = 0.0
         else:
             actuation = self.safety.actuate(
                 decisions, 0.0, dry_run=dry_run, now=cycle_start
