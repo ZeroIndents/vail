@@ -1,147 +1,153 @@
-"""Camera frame reader using Frigate snapshot API with ROI extraction and gamma linearization."""
+"""Multi-camera snapshot reader with ROI extraction and gamma-linearized luma.
+
+Every camera in the system is read through this module so that luma numbers are
+directly comparable: Rec.709 weights on the sRGB frame followed by a 2.2 gamma
+de-quantization, i.e. a value of 0.04 is twice the optical light of 0.02.
+
+Frames are cached for a short window (``cache_seconds``) because each poll cycle reads
+the same snapshot from more than one place (outdoor reference, luma engine, optional
+calibration dump).
+"""
 
 import io
 import time
-import requests
-import numpy as np
-from PIL import Image
 from dataclasses import dataclass
-from typing import Optional, Tuple, Dict, Any
+from typing import Dict, Optional, Sequence, Tuple
+
+import numpy as np
+import requests
+from PIL import Image
+
+GAMMA = 2.2
 
 
 @dataclass
-class ROIStats:
+class CameraAnalysis:
+    camera_id: str
     mean_luma: float
+    window_luma: float
     p10: float
     p90: float
     contrast: float
-    sky_luma: float
     timestamp: float
     frame_width: int
     frame_height: int
 
+    def as_dict(self) -> dict:
+        return {
+            "luma": round(self.mean_luma, 4),
+            "window_luma": round(self.window_luma, 4),
+            "p10": round(self.p10, 4),
+            "p90": round(self.p90, 4),
+            "contrast": round(self.contrast, 4),
+            "width": self.frame_width,
+            "height": self.frame_height,
+        }
+
 
 class CameraReader:
-    def __init__(self, frigate_api_url: str, timeout: float = 3.0):
+    def __init__(self, frigate_api_url: str, timeout: float = 3.0, cache_seconds: float = 0.75):
         self.api_url = frigate_api_url.rstrip("/")
         self.timeout = timeout
+        self.cache_seconds = cache_seconds
         self.session = requests.Session()
+        self._cache: Dict[str, Tuple[float, np.ndarray]] = {}
+
+    # ----------------------------------------------------------------- snapshots
 
     def fetch_snapshot(self, camera_id: str) -> Optional[np.ndarray]:
+        """Return the latest frame as float32 HxWx3 in 0..1, or None on failure."""
+        now = time.time()
+        cached = self._cache.get(camera_id)
+        if cached is not None and (now - cached[0]) <= self.cache_seconds:
+            return cached[1]
+
         url = f"{self.api_url}/api/{camera_id}/latest.jpg"
         try:
             resp = self.session.get(url, timeout=self.timeout)
-            if resp.status_code == 200 and resp.content:
-                img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-                return np.asarray(img, dtype=np.float32) / 255.0
+            if resp.status_code != 200 or not resp.content:
+                return None
+            image = Image.open(io.BytesIO(resp.content)).convert("RGB")
+            frame = np.asarray(image, dtype=np.float32) / 255.0
         except Exception:
             return None
-        return None
 
-    def analyze_zone(
+        self._cache[camera_id] = (now, frame)
+        return frame
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    # ---------------------------------------------------------------------- luma
+
+    @staticmethod
+    def clamp_roi(roi: Sequence[int], width: int, height: int) -> Tuple[int, int, int, int]:
+        x, y, rw, rh = (int(v) for v in roi)
+        x = max(0, min(x, width - 1))
+        y = max(0, min(y, height - 1))
+        rw = max(1, min(rw, width - x))
+        rh = max(1, min(rh, height - y))
+        return x, y, rw, rh
+
+    @staticmethod
+    def linear_luma(patch: np.ndarray) -> np.ndarray:
+        """Rec.709 luma of an RGB patch, gamma-linearized for physical brightness."""
+        raw = (
+            0.2126 * patch[:, :, 0]
+            + 0.7152 * patch[:, :, 1]
+            + 0.0722 * patch[:, :, 2]
+        )
+        return np.power(raw, GAMMA)
+
+    def roi_luma(self, frame: np.ndarray, roi: Sequence[int]) -> float:
+        h, w, _ = frame.shape
+        x, y, rw, rh = self.clamp_roi(roi, w, h)
+        return float(np.mean(self.linear_luma(frame[y : y + rh, x : x + rw])))
+
+    def analyze(
         self,
         camera_id: str,
-        roi: Tuple[int, int, int, int],
-        sky_roi: Optional[Tuple[int, int, int, int]] = None
-    ) -> Optional[ROIStats]:
+        stair_roi: Sequence[int],
+        window_roi: Optional[Sequence[int]] = None,
+    ) -> Optional[CameraAnalysis]:
+        """Measure the staircase ROI plus the optional window/aperture reference ROI."""
         frame = self.fetch_snapshot(camera_id)
         if frame is None:
             return None
 
         h, w, _ = frame.shape
-        x, y, rw, rh = roi
-        
-        # Clamp to bounds
-        x = max(0, min(x, w - 1))
-        y = max(0, min(y, h - 1))
-        rw = max(1, min(rw, w - x))
-        rh = max(1, min(rh, h - y))
+        x, y, rw, rh = self.clamp_roi(stair_roi, w, h)
+        patch = frame[y : y + rh, x : x + rw]
+        linear = self.linear_luma(patch)
 
-        roi_patch = frame[y : y + rh, x : x + rw]
+        mean_luma = float(np.mean(linear))
+        p10 = float(np.percentile(linear, 10))
+        p90 = float(np.percentile(linear, 90))
 
-        # Standard sRGB to Rec.709 grayscale luma weights: Y = 0.2126 R + 0.7152 G + 0.0722 B
-        raw_luma = (
-            0.2126 * roi_patch[:, :, 0]
-            + 0.7152 * roi_patch[:, :, 1]
-            + 0.0722 * roi_patch[:, :, 2]
-        )
-
-        # Gamma linearization: luma^2.2 (so optical doubling matches value doubling)
-        linear_luma = np.power(raw_luma, 2.2)
-
-        mean_luma = float(np.mean(linear_luma))
-        p10 = float(np.percentile(linear_luma, 10))
-        p90 = float(np.percentile(linear_luma, 90))
-        contrast = p90 - p10
-
-        # Sky / reference ROI analysis for dual-ROI occlusion check
-        sky_luma = 0.0
-        if sky_roi:
-            sx, sy, srw, srh = sky_roi
-            sx = max(0, min(sx, w - 1))
-            sy = max(0, min(sy, h - 1))
-            srw = max(1, min(srw, w - sx))
-            srh = max(1, min(srh, h - sy))
-            sky_patch = frame[sy : sy + srh, sx : sx + srw]
-            sky_raw = (
-                0.2126 * sky_patch[:, :, 0]
-                + 0.7152 * sky_patch[:, :, 1]
-                + 0.0722 * sky_patch[:, :, 2]
+        window_luma = 0.0
+        if window_roi:
+            wx, wy, wrw, wrh = self.clamp_roi(window_roi, w, h)
+            window_luma = float(
+                np.mean(self.linear_luma(frame[wy : wy + wrh, wx : wx + wrw]))
             )
-            sky_luma = float(np.mean(np.power(sky_raw, 2.2)))
 
-        return ROIStats(
-            mean_luma=round(mean_luma, 4),
-            p10=round(p10, 4),
-            p90=round(p90, 4),
-            contrast=round(contrast, 4),
-            sky_luma=round(sky_luma, 4),
+        return CameraAnalysis(
+            camera_id=camera_id,
+            mean_luma=round(mean_luma, 5),
+            window_luma=round(window_luma, 5),
+            p10=round(p10, 5),
+            p90=round(p90, 5),
+            contrast=round(p90 - p10, 5),
             timestamp=time.time(),
             frame_width=w,
             frame_height=h,
         )
 
-    def get_person_presence(self, camera_id: str, hold_seconds: float = 90.0) -> Tuple[bool, float]:
-        """
-        Check if Frigate detects an active person or recent person event on this camera.
-        Returns:
-            (is_present_or_held: bool, seconds_since_last_seen: float)
-        """
-        now = time.time()
-        # 1. In-progress events specifically labeled 'person'
-        try:
-            resp = self.session.get(
-                f"{self.api_url}/api/events?camera={camera_id}&label=person&in_progress=1",
-                timeout=self.timeout,
-            )
-            if resp.status_code == 200:
-                in_prog = resp.json()
-                if in_prog and isinstance(in_prog, list) and len(in_prog) > 0:
-                    return True, 0.0
-        except Exception:
-            pass
+    # ------------------------------------------------------------------ raw frame
 
-        # 2. Recent completed person events
-        try:
-            resp = self.session.get(
-                f"{self.api_url}/api/events?camera={camera_id}&label=person&limit=1",
-                timeout=self.timeout,
-            )
-            if resp.status_code == 200:
-                events = resp.json()
-                if events and isinstance(events, list) and len(events) > 0:
-                    e = events[0]
-                    end_time = e.get("end_time") or e.get("start_time") or 0.0
-                    secs_ago = max(0.0, now - end_time)
-                    if secs_ago <= hold_seconds:
-                        return True, round(secs_ago, 1)
-                    return False, round(secs_ago, 1)
-        except Exception:
-            pass
-
-        return False, 9999.0
-
-    def check_person_presence(self, camera_id: str, within_seconds: float = 60.0) -> bool:
-        """Backwards compatible person presence check."""
-        present, _ = self.get_person_presence(camera_id, within_seconds)
-        return present
+    def frame_as_image(self, camera_id: str):
+        """Latest frame as a PIL image (used by calibration mode)."""
+        frame = self.fetch_snapshot(camera_id)
+        if frame is None:
+            return None
+        return Image.fromarray((frame * 255.0).clip(0, 255).astype(np.uint8))
