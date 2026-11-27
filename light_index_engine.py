@@ -82,6 +82,7 @@ class LightIndexEngine:
             cam: collections.deque(maxlen=self.history_length) for cam in cameras_config
         }
         self._smoothed: Dict[str, float] = {}
+        self._ambient_smoothed: Dict[str, float] = {}
         # Learned daytime reference luma per camera (0.65 is a neutral starting point).
         self._baselines: Dict[str, float] = {cam: 0.65 for cam in cameras_config}
 
@@ -107,9 +108,17 @@ class LightIndexEngine:
         )
         self._smoothed[camera_id] = smoothed
 
-        # Model D: subtract the known artificial-light contribution while ON.
+        # Model D: subtract the known artificial-light contribution from the *raw*
+        # frame before smoothing. Subtracting from the EMA would leave the ambient
+        # reading depressed for ~10 s after the relay turns on (and elevated after it
+        # turns off), producing false darkness and false daylight.
         bulb_boost = float(cfg.get("bulb_luma_boost", 0.14))
-        ambient_luma = max(0.0, smoothed - bulb_boost) if switch_on else smoothed
+        raw_ambient = max(0.0, current_luma - bulb_boost) if switch_on else current_luma
+        previous_ambient = self._ambient_smoothed.get(camera_id)
+        ambient_luma = raw_ambient if previous_ambient is None else (
+            self.ema_alpha * raw_ambient + (1.0 - self.ema_alpha) * previous_ambient
+        )
+        self._ambient_smoothed[camera_id] = ambient_luma
 
         slope = 0.0
         if len(history) >= 2:

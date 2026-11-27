@@ -4,8 +4,9 @@ A person on *any* staircase camera counts as presence for the whole staircase: t
 lights are a single circuit, so partial occupancy is still occupancy. The hold timer
 lives here (not in the policy module) so the safety envelope only sees one boolean.
 
-If Frigate cannot be reached for every camera the previous presence result is reused
-with ``stale=True``; losing the detector must never be read as "the stairs are empty".
+If any camera cannot be queried, the surviving cameras are still used and the result
+is marked ``stale=True`` with presence forced to True: losing part of the detector must
+never be read as "the stairs are empty" and must not switch the lights off.
 """
 
 import time
@@ -43,7 +44,7 @@ class PersonTracker:
         self,
         frigate_api_url: str,
         camera_ids: List[str],
-        timeout: float = 3.0,
+        timeout: float = 1.5,
         cache_seconds: float = 0.75,
     ):
         self.api_url = frigate_api_url.rstrip("/")
@@ -100,24 +101,18 @@ class PersonTracker:
         per_camera: Dict[str, Optional[float]] = {
             cam: self.camera_seconds_since_person(cam) for cam in self.camera_ids
         }
-        healthy = all(secs is not None for secs in per_camera.values())
+        measured = {cam: secs for cam, secs in per_camera.items() if secs is not None}
+        healthy = len(measured) == len(self.camera_ids)
 
-        if not healthy and self._last is not None:
-            previous = PersonState(
-                is_present=self._last.is_present,
-                cameras_with_person=list(self._last.cameras_with_person),
-                seconds_since_last=self._last.seconds_since_last,
-                active_camera=self._last.active_camera,
+        if not measured:
+            # Completely blind: fail safe by assuming the stairs are occupied.
+            state = PersonState(
+                is_present=True,
+                seconds_since_last=0.0,
                 healthy=False,
                 stale=True,
                 timestamp=now,
             )
-            self._last, self._last_at = previous, now
-            return previous
-
-        measured = {cam: secs for cam, secs in per_camera.items() if secs is not None}
-        if not measured:
-            state = PersonState(is_present=False, healthy=False, stale=True, timestamp=now)
             self._last, self._last_at = state, now
             return state
 
@@ -127,14 +122,15 @@ class PersonTracker:
             active_camera = min(measured, key=lambda cam: measured[cam])
 
         state = PersonState(
-            is_present=seconds_since_last <= hold_seconds,
+            # A partially observed staircase cannot be declared empty.
+            is_present=True if not healthy else seconds_since_last <= hold_seconds,
             cameras_with_person=[
                 cam for cam, secs in measured.items() if secs <= hold_seconds
             ],
             seconds_since_last=seconds_since_last,
             active_camera=active_camera,
-            healthy=True,
-            stale=False,
+            healthy=healthy,
+            stale=not healthy,
             timestamp=now,
         )
         self._last, self._last_at = state, now

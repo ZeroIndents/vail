@@ -46,7 +46,7 @@ class CameraAnalysis:
 
 
 class CameraReader:
-    def __init__(self, frigate_api_url: str, timeout: float = 3.0, cache_seconds: float = 0.75):
+    def __init__(self, frigate_api_url: str,         timeout: float = 1.5, cache_seconds: float = 0.75):
         self.api_url = frigate_api_url.rstrip("/")
         self.timeout = timeout
         self.cache_seconds = cache_seconds

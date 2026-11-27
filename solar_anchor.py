@@ -26,7 +26,7 @@ class SolarAnchor:
         solar_entity: str = "sensor.solar_power",
         night_solar_threshold: float = 20.0,
         night_sun_elevation_threshold: float = 0.0,
-        timeout: float = 3.0,
+        timeout: float = 1.5,
     ):
         self.hass_url = hass_url.rstrip("/")
         self.headers = {

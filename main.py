@@ -52,6 +52,7 @@ class LightsAndCameraService:
         self._last_loop_log = 0.0
         self._last_state_refresh = 0.0
         self._last_mqtt_attempt = 0.0
+        self._retrain_thread: Optional[threading.Thread] = None
 
         signal.signal(signal.SIGINT, self._handle_exit)
         signal.signal(signal.SIGTERM, self._handle_exit)
@@ -65,7 +66,7 @@ class LightsAndCameraService:
         # ---------------------------------------------------------- data sources
         self.camera_reader = CameraReader(
             frigate_api_url=frigate_cfg.get("api_url", "http://127.0.0.1:5000"),
-            timeout=frigate_cfg.get("timeout_seconds", 3.0),
+            timeout=frigate_cfg.get("timeout_seconds", 1.5),
             cache_seconds=frigate_cfg.get("snapshot_cache_seconds", 0.75),
         )
         self.solar_anchor = SolarAnchor(
@@ -109,7 +110,7 @@ class LightsAndCameraService:
         self.person_tracker = PersonTracker(
             frigate_api_url=frigate_cfg.get("api_url", "http://127.0.0.1:5000"),
             camera_ids=[cfg.get("camera_id", cam) for cam, cfg in self.cameras.items()],
-            timeout=frigate_cfg.get("timeout_seconds", 3.0),
+            timeout=frigate_cfg.get("timeout_seconds", 1.5),
             cache_seconds=frigate_cfg.get("snapshot_cache_seconds", 0.75),
         )
 
@@ -254,21 +255,7 @@ class LightsAndCameraService:
             )
 
         if not assessments:
-            print(
-                f"[{time.strftime('%X')}] ⚠️  No staircase camera frames "
-                f"(failed: {', '.join(failures)}); holding current switch state"
-            )
-            payload = {
-                "timestamp": round(cycle_start, 2),
-                "error": "no camera data; policy skipped",
-                "camera_failures": failures,
-                "staircase_state": self.safety.staircase.state,
-                "entrance_state": self.safety.entrance.state,
-            }
-            self.mqtt.publish_state(payload)
-            with self._state_lock:
-                self.last_cycle = payload
-            return payload
+            return self._outage_cycle(cycle_start, failures, solar, outdoor, dry_run)
 
         features = {
             camera_id: self._build_features(assessment, outdoor, solar, stair_on)
@@ -402,15 +389,118 @@ class LightsAndCameraService:
                 {cam: cfg.get("name", cam) for cam, cfg in self.cameras.items()}
             )
 
+    def _outage_cycle(
+        self,
+        cycle_start: float,
+        failures: list,
+        solar: Any,
+        outdoor: Any,
+        dry_run: bool,
+    ) -> Dict[str, Any]:
+        """No staircase frames: keep the night safety floor instead of doing nothing."""
+        decisions = self.safety.evaluate_outage(solar, now=cycle_start)
+        person = self.person_tracker.last
+
+        if decisions is None:
+            print(
+                f"[{time.strftime('%X')}] ⚠️  No staircase camera frames "
+                f"(failed: {', '.join(failures)}); holding current switch state"
+            )
+            payload: Dict[str, Any] = {
+                "timestamp": round(cycle_start, 2),
+                "mode": "OUTAGE_HOLD",
+                "reason": "No camera data during daylight; holding current state",
+                "desired_state": self.safety.staircase.state,
+                "desired_entrance_state": self.safety.entrance.state,
+                "switch_state": self.safety.staircase.state,
+                "entrance_state": self.safety.entrance.state,
+                "luma": 0.0,
+                "ambient_luma": 0.0,
+                "outdoor_brightness": round(outdoor.brightness_index, 4),
+                "ml_prediction": "UNKNOWN",
+                "ml_confidence": 0.0,
+                "ml_source": "none",
+                "person_present": bool(person.is_present) if person else True,
+                "person_seconds_since": round(person.seconds_since_last, 1) if person else 0.0,
+                "person_cameras": list(person.cameras_with_person) if person else [],
+                "person_stale": True,
+                "is_night": self.safety.is_night_period(cycle_start, solar),
+                "solar_data_ok": solar.data_available,
+                "fault_detected": True,
+                "fault_message": f"camera unavailable: {', '.join(failures)}",
+                "camera_failures": failures,
+                "actuation": {},
+                "dry_run": dry_run,
+            }
+        else:
+            actuation = self.safety.actuate(
+                decisions, 0.0, dry_run=dry_run, now=cycle_start
+            )
+            faults = self.safety.check_verification(None, now=cycle_start)
+            fault = self.safety.fault_status()
+            if faults:
+                fault = {"fault_detected": True, "fault_message": "; ".join(faults)}
+            fault["fault_detected"] = True
+            fault["fault_message"] = (
+                (fault.get("fault_message") or "")
+                + ("; " if fault.get("fault_message") else "")
+                + f"camera unavailable: {', '.join(failures)}"
+            )
+            payload = {
+                "timestamp": round(cycle_start, 2),
+                "mode": decisions["staircase"].mode,
+                "entrance_mode": decisions["entrance"].mode,
+                "reason": decisions["staircase"].reason,
+                "entrance_reason": decisions["entrance"].reason,
+                "desired_state": decisions["staircase"].desired_state,
+                "desired_entrance_state": decisions["entrance"].desired_state,
+                "switch_state": self.safety.staircase.state,
+                "entrance_state": self.safety.entrance.state,
+                "luma": 0.0,
+                "ambient_luma": 0.0,
+                "outdoor_brightness": round(outdoor.brightness_index, 4),
+                "ml_prediction": "UNKNOWN",
+                "ml_confidence": 0.0,
+                "ml_source": "none",
+                "person_present": bool(person.is_present) if person else True,
+                "person_seconds_since": round(person.seconds_since_last, 1) if person else 0.0,
+                "person_cameras": list(person.cameras_with_person) if person else [],
+                "person_stale": True,
+                "is_night": True,
+                "solar_data_ok": solar.data_available,
+                "fault_detected": fault["fault_detected"],
+                "fault_message": fault["fault_message"],
+                "camera_failures": failures,
+                "actuation": actuation,
+                "dry_run": dry_run,
+            }
+
+        self.mqtt.publish_state(payload)
+        with self._state_lock:
+            self.last_cycle = payload
+        self._log_cycle(payload, decisions or {})
+        self._maybe_retrain(cycle_start)
+        return payload
+
     def _maybe_retrain(self, now: float) -> None:
-        try:
-            result = self.classifier.retrain_if_due()
-            if result is not None:
-                trained = [cam for cam, info in result.items() if info.get("trained")]
-                if trained:
-                    print(f"[{time.strftime('%X')}] [ML] Retrained: {', '.join(trained)}")
-        except Exception as exc:
-            print(f"[ML] Retrain failed: {exc}")
+        if self._retrain_thread is not None and self._retrain_thread.is_alive():
+            return
+        if self.classifier.retrain_due(now):
+            # Fitting GBDTs and permutation importance takes seconds; never block the
+            # 1 Hz control loop (a manual correction forces an immediate retrain).
+            def _train() -> None:
+                try:
+                    result = self.classifier.retrain()
+                    trained = [cam for cam, info in result.items() if info.get("trained")]
+                    if trained:
+                        print(f"[{time.strftime('%X')}] [ML] Retrained: {', '.join(trained)}")
+                except Exception as exc:
+                    print(f"[ML] Retrain failed: {exc}")
+
+            self._retrain_thread = threading.Thread(
+                target=_train, name="ml-retrain", daemon=True
+            )
+            self._retrain_thread.start()
 
         if now - self._last_prune > 86400.0:
             self._last_prune = now
@@ -448,10 +538,14 @@ class LightsAndCameraService:
         self.shutdown()
 
     def shutdown(self) -> None:
+        self.running = False
         if self.correction_server is not None:
             self.correction_server.stop()
         if self.mqtt_enabled:
             self.mqtt.disconnect()
+        if self._retrain_thread is not None and self._retrain_thread.is_alive():
+            # Let an in-flight retrain finish so it cannot write into a torn-down store.
+            self._retrain_thread.join(timeout=120.0)
         print("Service cleanly exited.")
 
     # -------------------------------------------------------------- calibration

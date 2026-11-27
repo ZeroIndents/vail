@@ -149,12 +149,22 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(payload["desired_state"], "on")
         self.assertEqual(payload["desired_entrance_state"], "on")
 
-    def test_no_camera_frames_skips_policy(self):
+    def test_daytime_camera_outage_holds_state(self):
         self.stub.cameras_down = True
         payload = self.stub.cycle()
-        self.assertIn("error", payload)
-        self.assertEqual(payload["staircase_state"], "off")
-        self.assertNotIn("desired_state", payload)
+        self.assertEqual(payload["mode"], "OUTAGE_HOLD")
+        self.assertEqual(payload["switch_state"], "off")
+        self.assertEqual(payload["desired_state"], "off")
+        self.assertTrue(payload["fault_detected"])
+
+    def test_night_camera_outage_still_forces_lighting(self):
+        self.stub.cameras_down = True
+        self.stub.solar = NIGHT
+        payload = self.stub.cycle()
+        self.assertEqual(payload["mode"], "NIGHT_OUTAGE")
+        self.assertEqual(payload["desired_state"], "on")
+        self.assertEqual(payload["desired_entrance_state"], "on")
+        self.assertTrue(payload["fault_detected"])
 
     def test_cycle_logs_training_samples(self):
         self.stub.cycle()
@@ -266,6 +276,27 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(status, 400)
 
 
+class PersonTrackerTests(unittest.TestCase):
+    def setUp(self):
+        from person_tracker import PersonTracker
+
+        self.tracker = PersonTracker("http://127.0.0.1:9", ["a", "b", "c"])
+
+    def test_partial_camera_failure_assumes_occupancy(self):
+        values = {"a": 500.0, "b": None, "c": 500.0}
+        self.tracker.camera_seconds_since_person = lambda cam: values[cam]
+        state = self.tracker.check_any_camera(hold_seconds=120)
+        self.assertTrue(state.is_present)
+        self.assertTrue(state.stale)
+        self.assertFalse(state.healthy)
+
+    def test_total_failure_assumes_occupancy(self):
+        self.tracker.camera_seconds_since_person = lambda cam: None
+        state = self.tracker.check_any_camera(hold_seconds=120)
+        self.assertTrue(state.is_present)
+        self.assertTrue(state.stale)
+
+
 class ActuatorTests(unittest.TestCase):
     class FakeResponse:
         def __init__(self, state):
@@ -335,6 +366,39 @@ class ActuatorTests(unittest.TestCase):
         self.assertFalse(results["staircase"]["applied"])
         self.assertEqual(self.session.posts, [])
         self.assertEqual(self.safety.staircase.state, "off")
+
+    def test_turning_off_cancels_luma_verification(self):
+        self.safety.actuate(
+            self.decisions({"staircase": "on", "entrance": "off"}), 0.10, dry_run=False
+        )
+        self.assertTrue(self.safety._luma_verify_pending)
+        self.safety.actuate(
+            self.decisions({"staircase": "off", "entrance": "off"}), 0.40, dry_run=False
+        )
+        self.assertFalse(self.safety._luma_verify_pending)
+        faults = self.safety.check_verification(0.40, now=time.time() + 30)
+        self.assertEqual(faults, [])
+
+    def test_stale_solar_does_not_force_night(self):
+        noon = time.mktime(time.strptime("2026-06-21 12:00", "%Y-%m-%d %H:%M"))
+        stale = SolarAnchorState(
+            sun_elevation=-10.0,
+            is_sun_below_horizon=True,
+            pv_watts=0.0,
+            is_night=True,
+            timestamp=noon,
+            data_available=False,
+        )
+        self.assertFalse(self.safety.is_night_period(noon, stale))
+        fresh = SolarAnchorState(
+            sun_elevation=-10.0,
+            is_sun_below_horizon=True,
+            pv_watts=0.0,
+            is_night=True,
+            timestamp=noon,
+            data_available=True,
+        )
+        self.assertTrue(self.safety.is_night_period(noon, fresh))
 
     def test_verify_reports_unresponsive_relay(self):
         self.safety.actuate(self.decisions({"staircase": "on", "entrance": "off"}), 0.10, dry_run=False)

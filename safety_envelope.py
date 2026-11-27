@@ -89,11 +89,15 @@ class SwitchActuator:
         self._pending: Optional[_PendingCommand] = None
 
     def refresh(self) -> str:
+        # A freshly commanded relay may still be propagating in HA/Shelly; reading now
+        # would revert the optimistic state and corrupt Model D bulb subtraction.
+        if self._pending is not None and time.time() < self._pending.deadline:
+            return self.state
         try:
             resp = self.session.get(
                 f"{self.hass_url}/api/states/{self.entity_id}",
                 headers=self.headers,
-                timeout=3.0,
+                timeout=1.5,
             )
             if resp.status_code == 200:
                 self.state = resp.json().get("state", "unknown")
@@ -113,7 +117,7 @@ class SwitchActuator:
                 f"{self.hass_url}/api/services/switch/{service}",
                 headers=self.headers,
                 json={"entity_id": self.entity_id},
-                timeout=3.0,
+                timeout=1.5,
             )
             if resp.status_code not in (200, 201):
                 self.last_error = f"HTTP {resp.status_code}"
@@ -224,10 +228,44 @@ class SafetyEnvelope:
         time_says_night = (current_minute >= self.evening_on_min) or (
             current_minute < self.morning_off_min
         )
-        solar_says_night = (
+        # Never trust stale solar telemetry: its fallback is "below horizon", which
+        # would light the building in broad daylight during an HA outage.
+        solar_ok = bool(getattr(solar, "data_available", True))
+        solar_says_night = solar_ok and (
             solar.is_sun_below_horizon or solar.sun_elevation <= 0.0 or solar.is_night
         )
         return time_says_night or solar_says_night
+
+    def evaluate_outage(
+        self, solar: SolarAnchorState, now: Optional[float] = None
+    ) -> Optional[Dict[str, SwitchDecision]]:
+        """Blind-mode decision when no staircase camera produced a frame.
+
+        Night is unconditional, so a total camera outage must not leave the stairs
+        dark. During daylight the caller keeps the current state instead.
+        """
+        now = time.time() if now is None else now
+        if not self.is_night_period(now, solar):
+            return None
+        reason = "Night mode with no camera data: unconditional safety lighting"
+        return {
+            "staircase": SwitchDecision(
+                name=self.staircase.name,
+                entity_id=self.staircase.entity_id,
+                desired_state=ON,
+                current_state=self.staircase.state,
+                mode="NIGHT_OUTAGE",
+                reason=reason,
+            ),
+            "entrance": SwitchDecision(
+                name=self.entrance.name,
+                entity_id=self.entrance.entity_id,
+                desired_state=ON,
+                current_state=self.entrance.state,
+                mode="NIGHT_OUTAGE",
+                reason=reason,
+            ),
+        }
 
     # --------------------------------------------------------------- policy
 
@@ -364,11 +402,22 @@ class SafetyEnvelope:
                 self._luma_verify_deadline = now + actuator.post_verify_seconds
                 self._luma_verify_pending = True
                 self.luma_fault = ""
+            elif key == "staircase" and target == OFF and not dry_run:
+                # Turning off inside the verification window must cancel the optical
+                # check, otherwise the drop in luma is reported as a bulb fault.
+                self._luma_verify_pending = False
+                self.luma_fault = ""
 
         return results
 
-    def check_verification(self, luma_now: float, now: Optional[float] = None) -> List[str]:
-        """Return fault messages for switches/lights that did not respond."""
+    def check_verification(
+        self, luma_now: Optional[float] = None, now: Optional[float] = None
+    ) -> List[str]:
+        """Return fault messages for switches/lights that did not respond.
+
+        Pass ``luma_now=None`` when no camera data is available: the optical Model D
+        check cannot be judged blind, so its pending check is dropped.
+        """
         now = time.time() if now is None else now
         faults: List[str] = []
 
@@ -377,7 +426,9 @@ class SafetyEnvelope:
             if fault:
                 faults.append(fault)
 
-        if self._luma_verify_pending and now >= self._luma_verify_deadline:
+        if luma_now is None:
+            self._luma_verify_pending = False
+        elif self._luma_verify_pending and now >= self._luma_verify_deadline:
             self._luma_verify_pending = False
             gain = luma_now - self._pre_command_luma
             if gain < 0.03:

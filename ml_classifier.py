@@ -425,18 +425,23 @@ class DarknessClassifier:
         self.last_retrain_result = result
         return result
 
-    def retrain_if_due(self) -> Optional[Dict[str, Any]]:
+    def retrain_due(self, now: Optional[float] = None) -> bool:
+        """True when a retrain should run; does not touch the training table."""
+        now = time.time() if now is None else now
         with self._lock:
             forced = self._force_retrain
-            last_trained = self._last_retrain
             last_attempt = self._last_attempt
-        now = time.time()
+        if forced:
+            return True
         missing = any(cam not in self._models for cam in self.camera_ids)
-        if not forced and not missing and (now - last_attempt) < self.retrain_interval_seconds:
-            return None
-        if not forced and missing and (now - last_attempt) < 600.0:
+        if missing:
             # Below the minimum sample count: retrying even once a minute would just
             # rewrite the training table's hot path. Try again every ten minutes.
+            return (now - last_attempt) >= 600.0
+        return (now - last_attempt) >= self.retrain_interval_seconds
+
+    def retrain_if_due(self) -> Optional[Dict[str, Any]]:
+        if not self.retrain_due():
             return None
         return self.retrain()
 
