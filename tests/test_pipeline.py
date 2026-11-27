@@ -1,0 +1,337 @@
+"""Offline tests for the v2 pipeline.
+
+No camera, Home Assistant, Frigate or MQTT traffic: snapshots and sensor readings are
+stubbed, the HA URL points to a closed local port and actuation always runs in dry-run
+mode, so the live staircase relay can never be touched by this suite.
+
+Run with:  venv/bin/python3 -m unittest discover -s tests -v
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+import numpy as np
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from camera_reader import CameraAnalysis
+from light_index_engine import CameraAssessment
+from main import LightsAndCameraService
+from ml_classifier import DarknessClassifier, Prediction
+from person_tracker import PersonState
+from safety_envelope import SafetyEnvelope
+from solar_anchor import SolarAnchorState
+from training_store import FEATURE_COLUMNS
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def make_config(tmpdir):
+    with open(os.path.join(PROJECT_ROOT, "config.yaml")) as handle:
+        config = yaml.safe_load(handle)
+    config["home_assistant"]["url"] = "http://127.0.0.1:9"
+    config["frigate"]["api_url"] = "http://127.0.0.1:9"
+    config["mqtt"]["enabled"] = False
+    config["correction_server"]["enabled"] = False
+    config["ml"]["model_path"] = os.path.join(tmpdir, "model.pkl")
+    config["ml"]["db_path"] = os.path.join(tmpdir, "training.db")
+    config["engine"]["min_command_cooldown_seconds"] = 0
+    path = os.path.join(tmpdir, "config.yaml")
+    with open(path, "w") as handle:
+        yaml.safe_dump(config, handle)
+    return path
+
+
+def frame(brightness):
+    return np.full((640, 480, 3), brightness, dtype=np.float32)
+
+
+DAY = SolarAnchorState(45.0, False, 4200.0, False, None, 180.0)
+NIGHT = SolarAnchorState(-12.0, True, 0.0, True, None, 90.0)
+NOBODY = PersonState(
+    is_present=False,
+    cameras_with_person=[],
+    seconds_since_last=9999.0,
+    active_camera="",
+    healthy=True,
+)
+SOMEONE = PersonState(
+    is_present=True,
+    cameras_with_person=["DemoB"],
+    seconds_since_last=4.0,
+    active_camera="DemoB",
+    healthy=True,
+)
+
+
+class StubService:
+    """Wraps a real service with stubbed data sources and no live side effects."""
+
+    def __init__(self, tmpdir, brightness=0.30):
+        self.tmpdir = tmpdir
+        self.service = LightsAndCameraService(make_config(tmpdir))
+        self.brightness = brightness
+        self.solar = DAY
+        self.person = NOBODY
+        self.published = []
+
+        service = self.service
+        service.camera_reader.fetch_snapshot = self._snapshot
+        service.solar_anchor.get_state = lambda: self.solar
+        service.person_tracker.check_any_camera = lambda hold_seconds=120.0: self.person
+        service.mqtt.publish_state = self.published.append
+        # Actuators read state from a closed port; pin them so decisions are stable.
+        service.safety.staircase.state = "off"
+        service.safety.entrance.state = "off"
+
+    def _snapshot(self, camera_id):
+        if camera_id == self.service.outdoor_ref.camera_id:
+            return frame(0.55)
+        if getattr(self, "cameras_down", False):
+            return None
+        return frame(self.brightness)
+
+    def cycle(self, dry_run=True):
+        return self.service.single_cycle(dry_run=dry_run)
+
+    def shutdown(self):
+        self.service.shutdown()
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.stub = StubService(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self.stub.shutdown)
+
+    def test_dark_consensus_commands_lights_on(self):
+        payload = self.stub.cycle()
+        self.assertEqual(payload["mode"], "SAFETY_DARK")
+        self.assertTrue(payload["consensus_dark"])
+        self.assertEqual(payload["desired_state"], "on")
+        self.assertEqual(payload["actuation"]["staircase"]["command"], "on")
+        self.assertEqual(payload["entrance_state"], "off")
+        self.assertEqual(len(payload["camera_failures"]), 0)
+
+    def test_dim_without_person_stays_off(self):
+        self.stub.brightness = 0.50  # sRGB 0.50 -> ~0.22 linear luma
+        payload = self.stub.cycle()
+        self.assertEqual(payload["mode"], "DAY_IDLE")
+        self.assertEqual(payload["desired_state"], "off")
+        self.assertEqual(payload["actuation"]["staircase"]["command"], None)
+
+    def test_dim_with_person_turns_lights_on(self):
+        self.stub.brightness = 0.50
+        self.stub.person = SOMEONE
+        payload = self.stub.cycle()
+        self.assertEqual(payload["mode"], "OCCUPANCY")
+        self.assertEqual(payload["desired_state"], "on")
+
+    def test_bright_with_person_stays_off(self):
+        self.stub.brightness = 0.65  # ~0.39 linear luma
+        self.stub.person = SOMEONE
+        payload = self.stub.cycle()
+        self.assertEqual(payload["desired_state"], "off")
+
+    def test_night_forces_both_switches_on(self):
+        self.stub.brightness = 0.65
+        self.stub.solar = NIGHT
+        payload = self.stub.cycle()
+        self.assertEqual(payload["mode"], "NIGHT_FULL_TIME")
+        self.assertEqual(payload["desired_state"], "on")
+        self.assertEqual(payload["desired_entrance_state"], "on")
+
+    def test_no_camera_frames_skips_policy(self):
+        self.stub.cameras_down = True
+        payload = self.stub.cycle()
+        self.assertIn("error", payload)
+        self.assertEqual(payload["staircase_state"], "off")
+        self.assertNotIn("desired_state", payload)
+
+    def test_cycle_logs_training_samples(self):
+        self.stub.cycle()
+        counts = self.stub.service.classifier.store.label_counts("DemoB")
+        self.assertEqual(sum(counts.values()), 1)
+        self.assertGreaterEqual(counts["DARK"], 1)
+
+    def test_samples_trigger_training(self):
+        classifier = self.stub.service.classifier
+        now = time.time()
+        rng = np.random.default_rng(0)
+        for camera_id in classifier.camera_ids:
+            for index in range(classifier.min_training_samples + 20):
+                ambient = float(rng.choice([0.05, 0.12, 0.24, 0.45]))
+                classifier.log_sample(
+                    camera_id,
+                    {
+                        "stair_luma": ambient,
+                        "window_luma": min(1.0, ambient * 2),
+                        "outdoor_sky_luma": 0.4,
+                        "outdoor_ground_luma": 0.2,
+                        "pv_watts": 3000.0,
+                        "sun_elevation": 40.0,
+                        "sun_azimuth": 180.0,
+                        "hour_sin": 0.5,
+                        "hour_cos": 0.5,
+                        "switch_state": "off",
+                        "ambient_luma": ambient,
+                    },
+                    timestamp=now - 500 + index,
+                )
+        result = classifier.retrain()
+        for camera_id in classifier.camera_ids:
+            self.assertTrue(result[camera_id]["trained"], result[camera_id])
+            prediction = classifier.predict(
+                camera_id,
+                {"ambient_luma": 0.24, "stair_luma": 0.24, "switch_state": "off"},
+            )
+            self.assertEqual(prediction.source, "model", prediction)
+            self.assertIn(prediction.label, ("BRIGHT", "DIM", "DARK"))
+
+
+class ClassifierTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.classifier = DarknessClassifier(
+            os.path.join(self._tmp.name, "model.pkl"),
+            os.path.join(self._tmp.name, "training.db"),
+            ["DemoB"],
+            min_training_samples=200,
+        )
+
+    def test_fallback_thresholds(self):
+        self.assertEqual(
+            self.classifier.predict("DemoB", {"stair_luma": 0.1}).label, "DARK"
+        )
+        self.assertEqual(
+            self.classifier.predict("DemoB", {"ambient_luma": 0.24}).label, "DIM"
+        )
+        self.assertEqual(
+            self.classifier.predict("DemoB", {"ambient_luma": 0.5}).label, "BRIGHT"
+        )
+
+    def test_night_auto_label_is_dark(self):
+        self.assertEqual(
+            self.classifier.auto_label({"ambient_luma": 0.6}, NIGHT), "DARK"
+        )
+
+    def test_correction_marks_samples_and_requests_retrain(self):
+        now = time.time()
+        features = {column: 0.1 for column in FEATURE_COLUMNS}
+        features["switch_state"] = "off"
+        for index in range(3):
+            self.classifier.log_sample(
+                "DemoB", features, timestamp=now - 3 + index
+            )
+        result = self.classifier.apply_correction(
+            "should_be_off", reason="test", window_seconds=10
+        )
+        self.assertEqual(result["label"], "BRIGHT")
+        self.assertEqual(result["cameras"][0]["updated_samples"], 3)
+        rows = self.classifier.store.fetch_samples("DemoB")
+        self.assertTrue(all(row["effective_label"] == "BRIGHT" for row in rows))
+
+    def test_unknown_camera_rejected(self):
+        with self.assertRaises(ValueError):
+            self.classifier.apply_correction("should_be_on", camera_id="attic")
+
+    def test_correction_server_routes(self):
+        from correction_server import CorrectionServer
+
+        server = CorrectionServer(self.classifier, lambda: {"mode": "DAY_IDLE"}, port=0)
+        status, payload = server.handle_request("GET", "/health", None)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        status, payload = server.handle_request("GET", "/status", None)
+        self.assertEqual(payload["mode"], "DAY_IDLE")
+        status, payload = server.handle_request("GET", "/model", None)
+        self.assertEqual(status, 200)
+        self.assertIn("models", payload)
+        status, payload = server.handle_request(
+            "POST", "/correct", json.dumps({"action": "should_be_on"})
+        )
+        self.assertEqual(status, 200)
+        status, payload = server.handle_request(
+            "POST", "/correct", json.dumps({"action": "nonsense"})
+        )
+        self.assertEqual(status, 400)
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.safety = SafetyEnvelope(
+            "http://127.0.0.1:9",
+            "token",
+            {
+                "staircase": {"entity_id": "switch.stairs", "name": "Stairs"},
+                "entrance": {"entity_id": "switch.entrance", "name": "Entrance"},
+            },
+        )
+        self.safety.staircase.state = "off"
+        self.safety.entrance.state = "off"
+
+    def assessment(self, camera_id, dark=False, dim=False):
+        value = 0.10 if dark else (0.24 if dim else 0.60)
+        return CameraAssessment(
+            camera_id=camera_id,
+            name=camera_id,
+            mean_luma=value,
+            smoothed_luma=value,
+            window_luma=0.05,
+            ambient_luma=value,
+            light_index=0.4,
+            slope=0.0,
+            event="STABLE",
+            is_dark=dark,
+            is_dim=dim,
+            is_occluded=False,
+            baseline=0.6,
+            timestamp=time.time(),
+        )
+
+    def test_single_dark_camera_does_not_force_lights(self):
+        states = {
+            "a": self.assessment("a", dark=True),
+            "b": self.assessment("b"),
+            "c": self.assessment("c"),
+        }
+        predictions = {
+            "a": Prediction("a", "DARK", 1.0, "model"),
+            "b": Prediction("b", "BRIGHT", 1.0, "model"),
+            "c": Prediction("c", "BRIGHT", 1.0, "model"),
+        }
+        decisions = self.safety.evaluate(states, predictions, NOBODY, DAY)
+        self.assertEqual(decisions["staircase"].desired_state, "off")
+
+    def test_missing_predictions_fall_back_to_measurements(self):
+        states = {
+            "a": self.assessment("a", dark=True),
+            "b": self.assessment("b", dark=True),
+        }
+        decisions = self.safety.evaluate(states, {}, NOBODY, DAY)
+        self.assertEqual(decisions["staircase"].desired_state, "on")
+
+    def test_entrance_follow_rule(self):
+        safety = SafetyEnvelope(
+            "http://127.0.0.1:9",
+            "token",
+            {
+                "staircase": {"entity_id": "switch.stairs"},
+                "entrance": {"entity_id": "switch.entrance"},
+            },
+            entrance_rule="follow_staircase",
+        )
+        states = {"a": self.assessment("a", dark=True), "b": self.assessment("b", dark=True)}
+        decisions = safety.evaluate(states, {}, NOBODY, DAY)
+        self.assertEqual(decisions["entrance"].desired_state, "on")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
