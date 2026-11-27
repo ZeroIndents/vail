@@ -116,6 +116,8 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(payload["consensus_dark"])
         self.assertEqual(payload["desired_state"], "on")
         self.assertEqual(payload["actuation"]["staircase"]["command"], "on")
+        # Dry run must not claim the relay changed.
+        self.assertEqual(payload["switch_state"], "off")
         self.assertEqual(payload["entrance_state"], "off")
         self.assertEqual(len(payload["camera_failures"]), 0)
 
@@ -262,6 +264,84 @@ class ClassifierTests(unittest.TestCase):
             "POST", "/correct", json.dumps({"action": "nonsense"})
         )
         self.assertEqual(status, 400)
+
+
+class ActuatorTests(unittest.TestCase):
+    class FakeResponse:
+        def __init__(self, state):
+            self.status_code = 200
+            self._state = state
+
+        def json(self):
+            return {"state": self._state}
+
+    class FakeSession:
+        def __init__(self, state="off"):
+            self.state = state
+            self.posts = []
+
+        def get(self, url, headers=None, timeout=None):
+            return ActuatorTests.FakeResponse(self.state)
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            self.posts.append(json["entity_id"])
+            self.state = "on" if url.endswith("turn_on") else "off"
+            return ActuatorTests.FakeResponse(self.state)
+
+    def setUp(self):
+        self.safety = SafetyEnvelope(
+            "http://127.0.0.1:9",
+            "token",
+            {
+                "staircase": {"entity_id": "switch.stairs", "name": "Stairs"},
+                "entrance": {"entity_id": "switch.entrance", "name": "Entrance"},
+            },
+            cooldown_seconds=0,
+            post_verify_seconds=5,
+        )
+        self.session = self.FakeSession("off")
+        self.safety.staircase.session = self.session
+        self.safety.entrance.session = self.session
+        self.safety.staircase.state = "off"
+        self.safety.entrance.state = "off"
+
+    def decisions(self, desired={"staircase": "on", "entrance": "on"}):
+        from safety_envelope import SwitchDecision
+
+        return {
+            "staircase": SwitchDecision(
+                "Stairs", "switch.stairs", desired["staircase"], "off", "TEST", "test"
+            ),
+            "entrance": SwitchDecision(
+                "Entrance",
+                "switch.entrance",
+                desired["entrance"],
+                "off",
+                "TEST",
+                "test",
+            ),
+        }
+
+    def test_applied_command_updates_state_and_verifies(self):
+        results = self.safety.actuate(self.decisions(), 0.10, dry_run=False)
+        self.assertTrue(results["staircase"]["applied"])
+        self.assertEqual(self.safety.staircase.state, "on")
+        self.assertEqual(self.session.posts, ["switch.stairs", "switch.entrance"])
+        faults = self.safety.check_verification(0.30, now=time.time() + 10)
+        self.assertEqual(faults, [])
+
+    def test_dry_run_never_calls_home_assistant(self):
+        results = self.safety.actuate(self.decisions(), 0.10, dry_run=True)
+        self.assertFalse(results["staircase"]["applied"])
+        self.assertEqual(self.session.posts, [])
+        self.assertEqual(self.safety.staircase.state, "off")
+
+    def test_verify_reports_unresponsive_relay(self):
+        self.safety.actuate(self.decisions({"staircase": "on", "entrance": "off"}), 0.10, dry_run=False)
+        self.session.state = "off"  # relay never switched
+        faults = self.safety.check_verification(0.10, now=time.time() + 10)
+        self.assertTrue(any("expected 'on'" in fault for fault in faults), faults)
+        self.assertTrue(self.safety.fault_status()["fault_detected"])
 
 
 class PolicyTests(unittest.TestCase):

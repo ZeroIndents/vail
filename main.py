@@ -50,7 +50,8 @@ class LightsAndCameraService:
         self.last_cycle: Dict[str, Any] = {}
         self._last_prune = 0.0
         self._last_loop_log = 0.0
-        self.camera_failures_seen = False
+        self._last_state_refresh = 0.0
+        self._last_mqtt_attempt = 0.0
 
         signal.signal(signal.SIGINT, self._handle_exit)
         signal.signal(signal.SIGTERM, self._handle_exit)
@@ -101,6 +102,7 @@ class LightsAndCameraService:
             self.cameras,
             dark_threshold=ml_cfg.get("fallback_dark_threshold", 0.18),
             dim_threshold=ml_cfg.get("fallback_dim_threshold", 0.30),
+            bright_threshold=engine_cfg.get("bright_luma_threshold", 0.30),
             ema_alpha=engine_cfg.get("ema_alpha", 0.25),
         )
 
@@ -140,8 +142,8 @@ class LightsAndCameraService:
             morning_off_hour=sched_cfg.get("morning_off_hour", 6),
             morning_off_minute=sched_cfg.get("morning_off_minute", 15),
             entrance_rule=entrance_cfg.get("rule", "night_only"),
-            bright_threshold=engine_cfg.get("bright_luma_threshold", 0.30),
         )
+        self.state_refresh_seconds = float(engine_cfg.get("state_refresh_seconds", 5.0))
 
         # ------------------------------------------------------------------ MQTT
         mqtt_cfg = self.config.get("mqtt", {})
@@ -224,6 +226,14 @@ class LightsAndCameraService:
 
     def single_cycle(self, dry_run: bool = True) -> Dict[str, Any]:
         cycle_start = time.time()
+        self._maybe_reconnect_mqtt(cycle_start)
+
+        # Re-read relay states so manual/HA/app changes are respected and Model D
+        # bulb subtraction uses the real ON/OFF state.
+        if cycle_start - self._last_state_refresh >= self.state_refresh_seconds:
+            self._last_state_refresh = cycle_start
+            self.safety.refresh_states()
+
         solar = self.solar_anchor.get_state()
         outdoor = self.outdoor_ref.analyze(solar)
         stair_on = self.safety.staircase_is_on
@@ -248,7 +258,6 @@ class LightsAndCameraService:
                 f"[{time.strftime('%X')}] ⚠️  No staircase camera frames "
                 f"(failed: {', '.join(failures)}); holding current switch state"
             )
-            self.camera_failures_seen = True
             payload = {
                 "timestamp": round(cycle_start, 2),
                 "error": "no camera data; policy skipped",
@@ -260,7 +269,6 @@ class LightsAndCameraService:
             with self._state_lock:
                 self.last_cycle = payload
             return payload
-        self.camera_failures_seen = bool(failures)
 
         features = {
             camera_id: self._build_features(assessment, outdoor, solar, stair_on)
@@ -291,6 +299,7 @@ class LightsAndCameraService:
                 "fault_message": "; ".join(verification_faults),
             }
         if failures:
+            fault["fault_detected"] = True
             fault["fault_message"] = (
                 (fault.get("fault_message") or "")
                 + ("; " if fault.get("fault_message") else "")
@@ -304,8 +313,10 @@ class LightsAndCameraService:
             "entrance_mode": decisions["entrance"].mode,
             "reason": decisions["staircase"].reason,
             "entrance_reason": decisions["entrance"].reason,
-            "switch_state": decisions["staircase"].current_state,
-            "entrance_state": decisions["entrance"].current_state,
+            # Actuator state changes only when a command is actually applied, so this
+            # stays truthful in dry-run mode.
+            "switch_state": self.safety.staircase.state,
+            "entrance_state": self.safety.entrance.state,
             "desired_state": decisions["staircase"].desired_state,
             "desired_entrance_state": decisions["entrance"].desired_state,
             "luma": round(mean_luma, 4),
@@ -324,6 +335,7 @@ class LightsAndCameraService:
             "person_cameras": person.cameras_with_person,
             "person_stale": person.stale,
             "is_night": self.safety.is_night_period(cycle_start, solar),
+            "solar_data_ok": solar.data_available,
             "sun_elevation": solar.sun_elevation,
             "sun_azimuth": solar.sun_azimuth,
             "pv_watts": solar.pv_watts,
@@ -365,6 +377,17 @@ class LightsAndCameraService:
             f"({payload['ml_confidence']:.2f}) | stairs {payload['switch_state'].upper()} | "
             f"entrance {payload['entrance_state'].upper()}{suffix} | {payload['reason']}"
         )
+
+    def _maybe_reconnect_mqtt(self, now: float) -> None:
+        if not self.mqtt_enabled or self.mqtt.connected:
+            return
+        if now - self._last_mqtt_attempt < 30.0:
+            return
+        self._last_mqtt_attempt = now
+        if self.mqtt.connect():
+            self.mqtt.publish_discovery(
+                {cam: cfg.get("name", cam) for cam, cfg in self.cameras.items()}
+            )
 
     def _maybe_retrain(self, now: float) -> None:
         try:

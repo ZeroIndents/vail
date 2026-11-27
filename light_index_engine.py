@@ -43,6 +43,7 @@ class CameraAssessment:
     is_occluded: bool
     baseline: float
     timestamp: float
+    is_bright: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -55,6 +56,7 @@ class CameraAssessment:
             "event": self.event,
             "is_dark": self.is_dark,
             "is_dim": self.is_dim,
+            "is_bright": self.is_bright,
             "is_occluded": self.is_occluded,
         }
 
@@ -65,12 +67,14 @@ class LightIndexEngine:
         cameras_config: Dict[str, dict],
         dark_threshold: float = 0.18,
         dim_threshold: float = 0.30,
+        bright_threshold: float = 0.30,
         ema_alpha: float = 0.25,
         history_length: int = 30,
     ):
         self.cameras_config = cameras_config
         self.dark_threshold = float(dark_threshold)
         self.dim_threshold = float(dim_threshold)
+        self.bright_threshold = float(bright_threshold)
         self.ema_alpha = float(ema_alpha)
         self.history_length = int(history_length)
 
@@ -127,6 +131,7 @@ class LightIndexEngine:
 
         is_dark = ambient_luma < self.dark_threshold
         is_dim = (not is_dark) and ambient_luma < self.dim_threshold
+        is_bright = ambient_luma >= self.bright_threshold
 
         # Bright outside but dark on the stairs == daylight is being occluded.
         outdoor_bright = outdoor is not None and not outdoor.stale and (
@@ -169,6 +174,7 @@ class LightIndexEngine:
             is_occluded=is_occluded,
             baseline=round(baseline, 4),
             timestamp=now,
+            is_bright=is_bright,
         )
 
     @staticmethod

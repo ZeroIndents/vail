@@ -14,6 +14,7 @@ class SolarAnchorState:
     is_night: bool
     timestamp: float
     sun_azimuth: float = 0.0
+    data_available: bool = True
 
 
 class SolarAnchor:
@@ -45,6 +46,7 @@ class SolarAnchor:
         sun_azimuth = 0.0
         is_sun_below = True
         pv_watts = 0.0
+        sun_ok = False
 
         # Query sun entity
         try:
@@ -56,6 +58,7 @@ class SolarAnchor:
             if resp.status_code == 200:
                 data = resp.json()
                 attrs = data.get("attributes", {})
+                sun_ok = True
                 sun_elevation = float(attrs.get("elevation", -10.0))
                 sun_azimuth = float(attrs.get("azimuth", 0.0))
                 is_sun_below = data.get("state") == "below_horizon" or sun_elevation < 0.0
@@ -92,4 +95,5 @@ class SolarAnchor:
             is_night=is_night,
             timestamp=time.time(),
             sun_azimuth=round(sun_azimuth, 2),
+            data_available=sun_ok,
         )

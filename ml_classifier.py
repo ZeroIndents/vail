@@ -119,6 +119,7 @@ class DarknessClassifier:
         self._lock = threading.Lock()
         self._models: Dict[str, Dict[str, Any]] = {}
         self._last_retrain = 0.0
+        self._last_attempt = 0.0
         self._force_retrain = False
         self.last_retrain_result: Dict[str, Any] = {}
         self._load_bundle()
@@ -207,9 +208,14 @@ class DarknessClassifier:
         return "BRIGHT"
 
     def auto_label(self, features: Dict[str, Any], solar: Any = None) -> str:
-        """System-assigned label used to bootstrap the training table."""
+        """System-assigned label used to bootstrap the training table.
+
+        The night override is skipped when the sun sensor is unavailable, otherwise an
+        HA outage during daylight would relabel every sample DARK and corrupt training.
+        """
         is_night = bool(getattr(solar, "is_night", False))
-        if is_night:
+        solar_ok = bool(getattr(solar, "data_available", True))
+        if is_night and solar_ok:
             return "DARK"
         return self.fallback_label(features)
 
@@ -315,6 +321,7 @@ class DarknessClassifier:
         from sklearn.inspection import permutation_importance
 
         result: Dict[str, Any] = {}
+        trained_any = False
         for camera_id in self.camera_ids:
             rows = self.store.fetch_samples(
                 camera_id, days=self.retention_days, max_rows=self.max_train_samples
@@ -394,9 +401,11 @@ class DarknessClassifier:
                 feature_importances=importances,
                 trained_at=trained_at,
             )
+            trained_any = True
             result[camera_id] = {
                 "trained": True,
                 "samples": len(rows),
+                "holdout_rows": len(hold_rows),
                 "accuracy": accuracy,
                 "estimator": estimator_name,
             }
@@ -405,23 +414,28 @@ class DarknessClassifier:
                 f"accuracy={accuracy}, estimator={estimator_name}"
             )
 
-        self._save_bundle()
+        if trained_any:
+            self._save_bundle()
         with self._lock:
             self._force_retrain = False
-            self._last_retrain = time.time()
+            self._last_attempt = time.time()
+            if trained_any:
+                self._last_retrain = self._last_attempt
         self.last_retrain_result = result
         return result
 
     def retrain_if_due(self) -> Optional[Dict[str, Any]]:
         with self._lock:
             forced = self._force_retrain
-            last = self._last_retrain
+            last_trained = self._last_retrain
+            last_attempt = self._last_attempt
         now = time.time()
         missing = any(cam not in self._models for cam in self.camera_ids)
-        if not forced and not missing and (now - last) < self.retrain_interval_seconds:
+        if not forced and not missing and (now - last_trained) < self.retrain_interval_seconds:
             return None
-        if not forced and missing and (now - last) < 60.0:
-            # Avoid retraining every second while the table is still below the minimum.
+        if not forced and missing and (now - last_attempt) < 600.0:
+            # Below the minimum sample count: retrying even once a minute would just
+            # rewrite the training table's hot path. Try again every ten minutes.
             return None
         return self.retrain()
 

@@ -160,7 +160,6 @@ class SafetyEnvelope:
         morning_off_hour: int = 6,
         morning_off_minute: int = 15,
         entrance_rule: str = "night_only",
-        bright_threshold: float = 0.30,
     ):
         self.hass_url = hass_url.rstrip("/")
         self.headers = {
@@ -169,7 +168,6 @@ class SafetyEnvelope:
         }
         self.session = requests.Session()
         self.occupancy_hold_seconds = float(occupancy_hold_seconds)
-        self.bright_threshold = float(bright_threshold)
         self.entrance_rule = entrance_rule
 
         self.evening_on_min = evening_on_hour * 60 + evening_on_minute
@@ -266,6 +264,9 @@ class SafetyEnvelope:
         required_votes = min(2, max(1, len(labels)))
         consensus_dark = dark_votes >= required_votes
         all_bright = bool(labels) and bright_votes == len(labels)
+        measured_all_bright = bool(assessments) and all(
+            getattr(a, "is_bright", False) for a in assessments
+        )
 
         if is_night:
             stair_reason = "Night mode: unconditional lighting until sunrise"
@@ -288,7 +289,7 @@ class SafetyEnvelope:
         else:
             stair_state = OFF
             stair_mode = "DAY_IDLE"
-            if all_bright:
+            if all_bright or measured_all_bright:
                 stair_reason = "Daylight adequate on all staircase cameras"
             elif person.is_present:
                 stair_reason = "Person present but staircase is bright; no light needed"
