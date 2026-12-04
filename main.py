@@ -336,6 +336,9 @@ class Service:
 
     def start(self) -> None:
         cfg = self.cfg
+        if not cfg.mqtt_enabled:
+            log("MQTT disabled: presence from Frigate REST polling only, no HA telemetry")
+            return
         self.presence.start(cfg.mqtt_broker, cfg.mqtt_port, cfg.mqtt_username, cfg.mqtt_password)
         if not self.dry_run:
             from telemetry import Telemetry

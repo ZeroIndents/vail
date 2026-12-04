@@ -70,6 +70,7 @@ class Settings:
     solar_entity: str
     ha_poll_seconds: float
 
+    mqtt_enabled: bool
     mqtt_broker: str
     mqtt_port: int
     mqtt_username: str
@@ -113,6 +114,14 @@ class Settings:
     extra: Dict[str, object] = field(default_factory=dict)
 
 
+def _read_secrets(base_dir: str) -> dict:
+    path = os.path.join(base_dir, "secrets.yaml")
+    if not os.path.exists(path):
+        return {}
+    with open(path) as handle:
+        return yaml.safe_load(handle) or {}
+
+
 def _read_token(cfg_token: str, base_dir: str) -> str:
     token = os.environ.get("HA_TOKEN", "").strip()
     if token:
@@ -142,6 +151,7 @@ def load(path: str) -> Settings:
     od, sw, sc = section("outdoor_reference"), section("switches"), section("schedule")
     po, ml = section("policy"), section("ml")
 
+    secrets = _read_secrets(base_dir)
     cameras: Dict[str, CameraSettings] = {}
     for cam_id, cam in (raw.get("cameras") or {}).items():
         cam = cam or {}
@@ -169,7 +179,13 @@ def load(path: str) -> Settings:
         raise ConfigError(f"cameras: Frigate zone names must be unique, got {zones}")
     if not str(ha.get("url", "")).strip():
         raise ConfigError("home_assistant.url is required")
-    if not str(mq.get("broker", "")).strip():
+    if mq.get("enabled", True) and str(mq.get("username", "")).strip() == "frigate" \
+            and not secrets.get("mqtt_username"):
+        raise ConfigError(
+            "mqtt: do not log in as 'frigate'. The broker treats the username as the client "
+            "id, so this daemon would kick Frigate off MQTT. Create a separate login and put "
+            "mqtt_username / mqtt_password in secrets.yaml, or set mqtt.enabled: false.")
+    if mq.get("enabled", True) and not str(mq.get("broker", "")).strip():
         raise ConfigError("mqtt.broker is required")
 
     token = _read_token(ha.get("token", ""), base_dir)
@@ -211,10 +227,12 @@ def load(path: str) -> Settings:
         sun_entity=str(ha.get("sun_entity", "sun.sun")),
         solar_entity=str(ha.get("solar_entity", "")),
         ha_poll_seconds=num(ha, "poll_seconds", 30, 1),
+        mqtt_enabled=bool(mq.get("enabled", True)),
         mqtt_broker=str(mq.get("broker", "")),
         mqtt_port=int(num(mq, "port", 1883, 1)),
-        mqtt_username=str(mq.get("username", "")),
-        mqtt_password=str(mq.get("password", "")),
+        # Credentials may live in secrets.yaml (mqtt_username / mqtt_password).
+        mqtt_username=str(secrets.get("mqtt_username") or mq.get("username", "")),
+        mqtt_password=str(secrets.get("mqtt_password") or mq.get("password", "")),
         discovery_prefix=str(mq.get("discovery_prefix", "homeassistant")),
         state_prefix=str(mq.get("state_topic_prefix", "vail/staircase_automation")),
         outdoor_camera=str(od.get("camera_id", "")),

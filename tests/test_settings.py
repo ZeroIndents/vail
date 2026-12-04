@@ -100,9 +100,32 @@ def test_ha_url_required(tmp_path):
         settings.load(variant(tmp_path, lambda r: r["home_assistant"].update(url="")))
 
 
-def test_mqtt_broker_required(tmp_path):
+def test_mqtt_broker_required_when_enabled(tmp_path):
     with pytest.raises(ConfigError):
-        settings.load(variant(tmp_path, lambda r: r["mqtt"].update(broker="")))
+        settings.load(variant(tmp_path, lambda r: r["mqtt"].update(enabled=True, broker="")))
+
+
+def test_mqtt_broker_not_required_when_disabled(tmp_path):
+    s = settings.load(variant(tmp_path, lambda r: r["mqtt"].update(enabled=False, broker="")))
+    assert s.mqtt_enabled is False
+
+
+def test_repo_config_has_mqtt_disabled_until_own_login():
+    assert settings.load(CONFIG).mqtt_enabled is False
+
+
+def test_mqtt_refuses_shared_frigate_login(tmp_path):
+    # The broker uses the username as client id: logging in as 'frigate' would kick Frigate.
+    with pytest.raises(ConfigError, match="frigate"):
+        settings.load(variant(tmp_path, lambda r: r["mqtt"].update(
+            enabled=True, username="demo", password="pw")))
+
+
+def test_mqtt_login_from_secrets(tmp_path):
+    path = variant(tmp_path, lambda r: r["mqtt"].update(enabled=True, username="frigate"))
+    (tmp_path / "secrets.yaml").write_text("mqtt_username: staircase\nmqtt_password: pw\n")
+    s = settings.load(path)
+    assert (s.mqtt_username, s.mqtt_password) == ("staircase", "pw")
 
 
 def test_min_person_score_above_one(tmp_path):
