@@ -1,644 +1,391 @@
 #!/usr/bin/env python3
-"""Multi-camera adaptive staircase lighting daemon.
+"""Staircase lighting daemon, v3 (event-driven).
 
-One 1 Hz cycle:
+Loop: wake on a presence change (Frigate MQTT) or every ``policy.loop_seconds``.
+Each cycle:
 
-1. read sun/PV (``solar_anchor``) and the outdoor reference camera
-2. measure all enabled staircase cameras (``camera_reader`` + ``light_index_engine``)
-3. build the per-camera feature vector, predict BRIGHT/DIM/DARK (``ml_classifier``),
-   and log the sample for later training
-4. aggregate person presence across cameras (``person_tracker``)
-5. evaluate the two-switch policy and actuate (``safety_envelope``)
-6. publish MQTT telemetry and service manual corrections over HTTP
+1. refresh sun/PV (every ``home_assistant.poll_seconds``) and the outdoor camera;
+2. read the masked stair luma of each camera (at most once per loop period);
+3. poll Frigate's REST events (reconcile, or fallback when MQTT is not delivering);
+4. refresh the relay state from HA and notice manual changes;
+5. estimate lights-off ambient per camera (``ambient_model``);
+6. decide (``controller``) and actuate (``relay``);
+7. log training samples and decisions to ``data/ambient.db``; publish telemetry.
 
-Failure policy: if no staircase camera yields a frame the policy is skipped entirely, so
-a camera/Frigate outage never turns the lights off. Partial camera loss still evaluates
-with the remaining cameras (2-of-N consensus adjusts accordingly).
+Usage:
+    main.py [config.yaml] [--dry-run] [--once]
+
+``--dry-run`` reads everything and logs what it would do, but never commands a relay
+and publishes no MQTT telemetry. It can run alongside the live service as a shadow.
 """
 
-import json
-import math
+import argparse
 import os
 import signal
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
-import yaml
+import settings as settings_mod
+from ambient_model import AmbientEstimator
+from controller import KEEP, OFF, ON, CameraLevel, Controller, Inputs
+from light_meter import LightMeter, Reading
+from presence import NEVER, PresenceTracker
+from relay import Relay
+from solar_anchor import SolarAnchor, SolarAnchorState
 
-from camera_reader import CameraReader
-from correction_server import CorrectionServer
-from light_index_engine import LightIndexEngine
-from ml_classifier import DarknessClassifier
-from mqtt_publisher import MQTTPublisher, slug
-from outdoor_reference import OutdoorReference
-from person_tracker import PersonTracker
-from safety_envelope import SafetyEnvelope
-from solar_anchor import SolarAnchor
-
-CALIBRATION_DIR = "data/calibration"
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_EVERY = 60.0
+DECISION_LOG_EVERY = 60.0
+DECISION_RETENTION_DAYS = 14.0
 
 
-class LightsAndCameraService:
-    def __init__(self, config_path: str):
-        with open(config_path, "r") as handle:
-            self.config = yaml.safe_load(handle) or {}
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
+
+class Service:
+    def __init__(self, cfg: settings_mod.Settings, dry_run: bool = False):
+        self.cfg = cfg
+        self.dry_run = dry_run
         self.running = True
-        self._state_lock = threading.Lock()
-        self.last_cycle: Dict[str, Any] = {}
-        self._last_prune = 0.0
-        self._last_loop_log = 0.0
-        self._last_state_refresh = 0.0
-        self._last_mqtt_attempt = 0.0
-        self._mqtt_was_connected = False
-        self._last_sample_log = 0.0
+
+        self.meter = LightMeter(cfg.frigate_url, cfg.frigate_timeout, cfg.snapshot_height)
+        self.presence = PresenceTracker(
+            {cam: c.zone for cam, c in cfg.cameras.items()},
+            min_score=cfg.min_person_score,
+            topic_prefix=cfg.frigate_prefix,
+            frigate_url=cfg.frigate_url,
+            timeout=cfg.frigate_timeout,
+            reconcile_seconds=cfg.reconcile_seconds,
+        )
+
+        self.estimator = AmbientEstimator(
+            {cam: c.initial_bulb_gain for cam, c in cfg.cameras.items()},
+            cfg.data_dir, cfg.quantile, cfg.max_mae,
+        )
+        self.controller = Controller(
+            evening_on_min=cfg.evening_on_min,
+            morning_off_min=cfg.morning_off_min,
+            occupancy_hold=cfg.occupancy_hold_seconds,
+            dark_dwell=cfg.dark_dwell_seconds,
+            bright_dwell=cfg.bright_dwell_seconds,
+            min_on=cfg.min_on_seconds,
+            manual_override=cfg.manual_override_seconds,
+            entrance_rule=cfg.entrance_rule,
+        )
+        self.stairs = Relay(cfg.ha_url, cfg.ha_token, cfg.staircase_entity, cfg.staircase_name,
+                            cfg.command_cooldown_seconds, cfg.verify_seconds)
+        self.entrance = (
+            Relay(cfg.ha_url, cfg.ha_token, cfg.entrance_entity, cfg.entrance_name,
+                  cfg.command_cooldown_seconds, cfg.verify_seconds)
+            if cfg.entrance_entity else None
+        )
+        self.solar_source = SolarAnchor(cfg.ha_url, cfg.ha_token, cfg.sun_entity, cfg.solar_entity)
+
+        self.telemetry = None     # created in start()
+
+        self.solar: Optional[SolarAnchorState] = None
+        self.outdoor: Dict[str, Optional[float]] = {"sky_luma": None, "ground_luma": None}
+        self.readings: Dict[str, Optional[Reading]] = {}
+        self._solar_at = self._outdoor_at = self._read_at = self._refresh_at = 0.0
+        self._sample_at: Dict[str, float] = {}
+        self._last_log = self._last_decision_log = 0.0
+        self._last_mode = ""
+        self._last_command: Optional[str] = None
         self._retrain_thread: Optional[threading.Thread] = None
+        self._last_retrain_day = -1
+        self._last_relay_state = "unknown"
 
-        signal.signal(signal.SIGINT, self._handle_exit)
-        signal.signal(signal.SIGTERM, self._handle_exit)
+    # ------------------------------------------------------------- sources
 
-        frigate_cfg = self.config.get("frigate", {})
-        ha_cfg = self.config.get("home_assistant", {})
-        engine_cfg = self.config.get("engine", {})
-        ml_cfg = self.config.get("ml", {})
-        sched_cfg = self.config.get("schedule", {})
-        # 1 Hz logging is 260k rows/day/camera; a 5 s cadence keeps the training table
-        # and its scans small without losing diurnal coverage.
-        self.sample_interval_seconds = float(ml_cfg.get("sample_interval_seconds", 5.0))
+    def _refresh_solar(self, now: float) -> None:
+        if now - self._solar_at < self.cfg.ha_poll_seconds and self.solar is not None:
+            return
+        self._solar_at = now
+        self.solar = self.solar_source.get_state()
 
-        # ---------------------------------------------------------- data sources
-        self.camera_reader = CameraReader(
-            frigate_api_url=frigate_cfg.get("api_url", "http://127.0.0.1:5000"),
-            timeout=frigate_cfg.get("timeout_seconds", 1.5),
-            cache_seconds=frigate_cfg.get("snapshot_cache_seconds", 0.75),
-        )
-        self.solar_anchor = SolarAnchor(
-            hass_url=ha_cfg.get("url", "http://demo.invalid:8123"),
-            hass_token=ha_cfg.get("token", ""),
-            sun_entity=ha_cfg.get("sun_entity", "sun.sun"),
-            solar_entity=ha_cfg.get("solar_entity", "sensor.production"),
-            night_solar_threshold=engine_cfg.get("night_solar_threshold_watts", 20.0),
-            night_sun_elevation_threshold=engine_cfg.get("night_sun_elevation_threshold", 0.0),
-        )
+    def _refresh_outdoor(self, now: float) -> None:
+        if not self.cfg.outdoor_camera or now - self._outdoor_at < self.cfg.sample_interval_seconds:
+            return
+        self._outdoor_at = now
+        frame = self.meter.fetch(self.cfg.outdoor_camera)
+        if frame is None:
+            self.outdoor = {"sky_luma": None, "ground_luma": None}
+            return
+        sky = self.meter.measure_frame(self.cfg.outdoor_camera + ":sky", frame, self.cfg.outdoor_sky)
+        ground = self.meter.measure_frame(self.cfg.outdoor_camera + ":ground", frame,
+                                          self.cfg.outdoor_ground)
+        self.outdoor = {"sky_luma": sky.mean if sky else None,
+                        "ground_luma": ground.mean if ground else None}
 
-        outdoor_cfg = self.config.get("outdoor_reference", {})
-        self.outdoor_ref = OutdoorReference(
-            camera_reader=self.camera_reader,
-            camera_id=outdoor_cfg.get("camera_id", "DemoEntry"),
-            sky_roi=outdoor_cfg.get("roi", [0, 0, 640, 180]),
-            ground_roi=outdoor_cfg.get("ground_roi", [0, 180, 640, 180]),
-            overcast_sky_luma=outdoor_cfg.get("overcast_sky_luma", 0.35),
-            overcast_pv_watts=outdoor_cfg.get("overcast_pv_watts", 150.0),
-            overcast_min_elevation=outdoor_cfg.get("overcast_min_elevation", 10.0),
-        )
+    def _refresh_light(self, now: float) -> None:
+        if now - self._read_at < self.cfg.loop_seconds * 0.9:
+            return                       # woken early by presence: reuse fresh readings
+        self._read_at = now
+        for cam, c in self.cfg.cameras.items():
+            self.readings[cam] = self.meter.read(cam, c.stair_polygon)
 
-        # --------------------------------------------------------- staircase cams
-        self.cameras: Dict[str, dict] = {
-            camera_id: cfg
-            for camera_id, cfg in (self.config.get("staircase_cameras") or {}).items()
-            if cfg.get("enabled", True)
-        }
-        if not self.cameras:
-            raise ValueError("config.yaml defines no enabled staircase_cameras")
-        self.camera_ids = list(self.cameras)
-
-        self.engine = LightIndexEngine(
-            self.cameras,
-            dark_threshold=ml_cfg.get("fallback_dark_threshold", 0.18),
-            dim_threshold=ml_cfg.get("fallback_dim_threshold", 0.30),
-            bright_threshold=engine_cfg.get("bright_luma_threshold", 0.30),
-            ema_alpha=engine_cfg.get("ema_alpha", 0.25),
-        )
-
-        self.person_tracker = PersonTracker(
-            frigate_api_url=frigate_cfg.get("api_url", "http://127.0.0.1:5000"),
-            camera_ids=[cfg.get("camera_id", cam) for cam, cfg in self.cameras.items()],
-            timeout=frigate_cfg.get("timeout_seconds", 1.5),
-            cache_seconds=frigate_cfg.get("snapshot_cache_seconds", 0.75),
-        )
-
-        # ------------------------------------------------------------------- ML
-        self.classifier = DarknessClassifier(
-            model_path=ml_cfg.get("model_path", "data/model.pkl"),
-            db_path=ml_cfg.get("db_path", "data/training.db"),
-            camera_ids=self.camera_ids,
-            min_training_samples=ml_cfg.get("min_training_samples", 200),
-            dark_threshold=ml_cfg.get("fallback_dark_threshold", 0.18),
-            dim_threshold=ml_cfg.get("fallback_dim_threshold", 0.30),
-            retrain_interval_hours=ml_cfg.get("retrain_interval_hours", 6),
-            max_train_samples=ml_cfg.get("max_train_samples", 20000),
-            max_samples_per_class=ml_cfg.get("max_samples_per_class", 4000),
-            retention_days=ml_cfg.get("retention_days", 30),
-        )
-
-        # --------------------------------------------------------------- policy
-        switches_cfg = self.config.get("switches", {})
-        entrance_cfg = switches_cfg.get("entrance", {})
-        self.safety = SafetyEnvelope(
-            hass_url=ha_cfg.get("url", "http://demo.invalid:8123"),
-            hass_token=ha_cfg.get("token", ""),
-            switches=switches_cfg,
-            occupancy_hold_seconds=engine_cfg.get("occupancy_hold_seconds", 120),
-            cooldown_seconds=engine_cfg.get("min_command_cooldown_seconds", 5),
-            post_verify_seconds=engine_cfg.get("post_command_verify_seconds", 15),
-            evening_on_hour=sched_cfg.get("evening_on_hour", 17),
-            evening_on_minute=sched_cfg.get("evening_on_minute", 30),
-            morning_off_hour=sched_cfg.get("morning_off_hour", 6),
-            morning_off_minute=sched_cfg.get("morning_off_minute", 15),
-            entrance_rule=entrance_cfg.get("rule", "night_only"),
-            min_model_confidence=ml_cfg.get("min_prediction_confidence", 0.6),
-        )
-        self.state_refresh_seconds = float(engine_cfg.get("state_refresh_seconds", 5.0))
-
-        # ------------------------------------------------------------------ MQTT
-        mqtt_cfg = self.config.get("mqtt", {})
-        self.mqtt = MQTTPublisher(
-            broker=mqtt_cfg.get("broker", "demo.invalid"),
-            port=mqtt_cfg.get("port", 1883),
-            username=mqtt_cfg.get("username", ""),
-            password=mqtt_cfg.get("password", ""),
-            discovery_prefix=mqtt_cfg.get("discovery_prefix", "homeassistant"),
-            state_prefix=mqtt_cfg.get("state_topic_prefix", "vail/staircase_automation"),
-        )
-        self.mqtt_enabled = mqtt_cfg.get("enabled", True)
-        if self.mqtt_enabled and self.mqtt.connect():
-            self.mqtt.publish_discovery(
-                {cam: cfg.get("name", cam) for cam, cfg in self.cameras.items()}
-            )
-
-        # ------------------------------------------------------- correction server
-        api_cfg = self.config.get("correction_server", {})
-        self.correction_server: Optional[CorrectionServer] = None
-        if api_cfg.get("enabled", True):
-            self.correction_server = CorrectionServer(
-                classifier=self.classifier,
-                state_provider=self.state_snapshot,
-                host=api_cfg.get("host", "0.0.0.0"),
-                port=api_cfg.get("port", 8099),
-            )
-            self.correction_server.start()
-
-        self.poll_interval = float(engine_cfg.get("poll_interval_seconds", 1.0))
-
-    # ------------------------------------------------------------------ helpers
-
-    def _handle_exit(self, signum, frame):
-        print(f"\n[{time.strftime('%X')}] Shutdown signal ({signum}) received. Stopping...")
-        self.running = False
-
-    def _build_features(
-        self,
-        assessment,
-        outdoor,
-        solar,
-        switch_on: bool,
-    ) -> Dict[str, Any]:
-        hour_fraction = time.localtime(assessment.timestamp).tm_hour + (
-            time.localtime(assessment.timestamp).tm_min / 60.0
-        )
-        angle = 2.0 * math.pi * (hour_fraction / 24.0)
+    def _conditions(self) -> Dict[str, Optional[float]]:
+        s = self.solar
+        ok = bool(s and s.data_available)
         return {
-            "stair_luma": assessment.smoothed_luma,
-            "window_luma": assessment.window_luma,
-            "outdoor_sky_luma": outdoor.sky_luma,
-            "outdoor_ground_luma": outdoor.ground_luma,
-            "pv_watts": solar.pv_watts,
-            "sun_elevation": solar.sun_elevation,
-            "sun_azimuth": solar.sun_azimuth,
-            "hour_sin": math.sin(angle),
-            "hour_cos": math.cos(angle),
-            "switch_state": "on" if switch_on else "off",
-            "ambient_luma": assessment.ambient_luma,
+            "sun_elevation": s.sun_elevation if ok else None,
+            "sun_azimuth": s.sun_azimuth if ok else None,
+            "pv_watts": s.pv_watts if ok else None,
+            "sky_luma": self.outdoor.get("sky_luma"),
+            "ground_luma": self.outdoor.get("ground_luma"),
         }
 
-    def state_snapshot(self) -> Dict[str, Any]:
-        with self._state_lock:
-            snapshot = dict(self.last_cycle)
-        snapshot["model"] = self.classifier.model_info()
-        snapshot["config"] = {
-            "cameras": {
-                cam: {"name": cfg.get("name", cam), "enabled": cfg.get("enabled", True)}
-                for cam, cfg in self.cameras.items()
-            },
-            "staircase_switch": self.safety.staircase.entity_id,
-            "entrance_switch": self.safety.entrance.entity_id,
-            "entrance_rule": self.safety.entrance_rule,
-            "poll_interval_seconds": self.poll_interval,
-        }
-        return snapshot
+    def _refresh_relays(self, now: float) -> None:
+        pending = self.stairs._pending is not None
+        interval = (self.cfg.loop_seconds if (self.dry_run or pending)
+                    else self.cfg.state_refresh_seconds)
+        if now - self._refresh_at < interval:
+            return
+        previous_refresh, self._refresh_at = self._refresh_at, now
+        before = self.stairs.state
+        state = self.stairs.refresh()
+        if self.entrance is not None:
+            self.entrance.refresh()
+        if before in (ON, OFF) and state in (ON, OFF) and state != before:
+            # Changed outside this daemon. In dry-run that is the live service acting,
+            # polled every loop, so its timing is good enough to learn the bulb gain.
+            self.estimator.transition(now, state == ON, learn=self.dry_run)
+            # Samples logged since the previous poll may already show the new state.
+            self.estimator.store.mark_near_transition(previous_refresh - 1.0, now)
+            log(f"relay changed externally: {before} -> {state}")
 
-    # -------------------------------------------------------------------- cycle
+    # --------------------------------------------------------------- cycle
 
-    def single_cycle(self, dry_run: bool = True) -> Dict[str, Any]:
-        cycle_start = time.time()
-        self._maybe_reconnect_mqtt(cycle_start)
-
-        # Re-read relay states so manual/HA/app changes are respected and Model D
-        # bulb subtraction uses the real ON/OFF state.
-        if cycle_start - self._last_state_refresh >= self.state_refresh_seconds:
-            self._last_state_refresh = cycle_start
-            self.safety.refresh_states()
-
-        solar = self.solar_anchor.get_state()
-        outdoor = self.outdoor_ref.analyze(solar)
-        stair_on = self.safety.staircase_is_on
-
-        assessments: Dict[str, Any] = {}
-        failures = []
-        for camera_id, cfg in self.cameras.items():
-            analysis = self.camera_reader.analyze(
-                cfg.get("camera_id", camera_id),
-                cfg.get("stair_roi", [40, 60, 400, 520]),
-                cfg.get("window_roi"),
-            )
-            if analysis is None:
-                failures.append(camera_id)
-                continue
-            assessments[camera_id] = self.engine.update(
-                camera_id, analysis, solar, outdoor, switch_on=stair_on
-            )
-
-        if not assessments:
-            return self._outage_cycle(cycle_start, failures, solar, outdoor, dry_run)
-
-        features = {
-            camera_id: self._build_features(assessment, outdoor, solar, stair_on)
-            for camera_id, assessment in assessments.items()
-        }
-        predictions = self.classifier.predict_all(features)
-        if cycle_start - self._last_sample_log >= self.sample_interval_seconds:
-            self._last_sample_log = cycle_start
-            for camera_id, feature_vector in features.items():
-                self.classifier.log_sample(camera_id, feature_vector, solar)
-
-        person = self.person_tracker.check_any_camera(self.safety.occupancy_hold_seconds)
-        decisions = self.safety.evaluate(
-            assessments, predictions, person, solar, outdoor, now=cycle_start
-        )
-
-        mean_luma = sum(a.smoothed_luma for a in assessments.values()) / len(assessments)
-        mean_ambient = sum(a.ambient_luma for a in assessments.values()) / len(assessments)
-        mean_index = sum(a.light_index for a in assessments.values()) / len(assessments)
-        actuation = self.safety.actuate(decisions, mean_luma, dry_run=dry_run, now=cycle_start)
-        verification_faults = self.safety.check_verification(mean_luma, now=cycle_start)
-
-        labels = [predictions[cam].label for cam in assessments]
-        ml_label = self.engine.consensus_label(labels)
-        # Rule-based fallbacks carry no model certainty; averaging them in would
-        # report a fake 1.0 confidence while the model is still bootstrapping.
-        model_predictions = [p for p in predictions.values() if p.source == "model"]
-        ml_confidence = (
-            sum(p.confidence for p in model_predictions) / len(model_predictions)
-            if model_predictions
-            else 0.0
-        )
-        ml_source = (
-            "fallback"
-            if not model_predictions
-            else ("model" if len(model_predictions) == len(predictions) else "mixed")
-        )
-        fault = self.safety.fault_status()
-        if verification_faults:
-            fault = {
-                "fault_detected": True,
-                "fault_message": "; ".join(verification_faults),
-            }
-        if failures:
-            fault["fault_detected"] = True
-            fault["fault_message"] = (
-                (fault.get("fault_message") or "")
-                + ("; " if fault.get("fault_message") else "")
-                + f"camera unavailable: {', '.join(failures)}"
-            )
-
-        telemetry = MQTTPublisher.camera_telemetry(assessments, predictions)
-        payload: Dict[str, Any] = {
-            "timestamp": round(cycle_start, 2),
-            "mode": decisions["staircase"].mode,
-            "entrance_mode": decisions["entrance"].mode,
-            "reason": decisions["staircase"].reason,
-            "entrance_reason": decisions["entrance"].reason,
-            # Actuator state changes only when a command is actually applied, so this
-            # stays truthful in dry-run mode.
-            "switch_state": self.safety.staircase.state,
-            "entrance_state": self.safety.entrance.state,
-            "desired_state": decisions["staircase"].desired_state,
-            "desired_entrance_state": decisions["entrance"].desired_state,
-            "luma": round(mean_luma, 4),
-            "ambient_luma": round(mean_ambient, 4),
-            "light_index": round(mean_index, 4),
-            "outdoor_brightness": round(outdoor.brightness_index, 4),
-            "outdoor_sky_luma": round(outdoor.sky_luma, 4),
-            "outdoor_overcast": outdoor.is_overcast,
-            "ml_prediction": ml_label,
-            "ml_confidence": round(ml_confidence, 4),
-            "ml_source": ml_source,
-            "is_dark": any(a.is_dark for a in assessments.values()),
-            "consensus_dark": self.engine.consensus_dark(list(assessments.values())),
-            "is_occluded": any(a.is_occluded for a in assessments.values()),
-            "person_present": person.is_present,
-            "person_seconds_since": round(person.seconds_since_last, 1),
-            "person_cameras": person.cameras_with_person,
-            "person_stale": person.stale,
-            "is_night": self.safety.is_night_period(cycle_start, solar),
-            "solar_data_ok": solar.data_available,
-            "sun_elevation": solar.sun_elevation,
-            "sun_azimuth": solar.sun_azimuth,
-            "pv_watts": solar.pv_watts,
-            "fault_detected": fault["fault_detected"],
-            "fault_message": fault["fault_message"],
-            "camera_failures": failures,
-            "actuation": actuation,
-            "dry_run": dry_run,
-            "cameras": telemetry["nested"],
-        }
-        payload.update(telemetry["flat"])
-        self.mqtt.publish_state(payload)
-
-        with self._state_lock:
-            self.last_cycle = payload
-
-        self._log_cycle(payload, decisions)
-        self._maybe_retrain(cycle_start)
-        return payload
-
-    def _log_cycle(self, payload: Dict[str, Any], decisions: Dict[str, Any]) -> None:
+    def cycle(self) -> dict:
         now = time.time()
-        transition = payload["switch_state"] != payload["desired_state"]
-        if now - self._last_loop_log < 10.0 and not transition and not payload["actuation"]:
-            return
-        self._last_loop_log = now
-        flags = []
-        if payload["person_present"]:
-            flags.append(f"person({payload['person_seconds_since']:.0f}s)")
-        if payload["fault_detected"]:
-            flags.append("FAULT")
-        if payload["camera_failures"]:
-            flags.append("camera-gap")
-        suffix = (" | " + " ".join(flags)) if flags else ""
-        print(
-            f"[{time.strftime('%X')}] [{payload['mode']}] "
-            f"luma {payload['luma']:.3f} (amb {payload['ambient_luma']:.3f}) | "
-            f"outdoor {payload['outdoor_brightness']:.3f} | ML {payload['ml_prediction']} "
-            f"({payload['ml_confidence']:.2f}) | stairs {payload['switch_state'].upper()} | "
-            f"entrance {payload['entrance_state'].upper()}{suffix} | {payload['reason']}"
-        )
+        self._refresh_solar(now)
+        self._refresh_outdoor(now)
+        self._refresh_light(now)
+        self.presence.poll_rest(fallback_interval=self.cfg.loop_seconds)
+        self._refresh_relays(now)
 
-    def _maybe_reconnect_mqtt(self, now: float) -> None:
-        if not self.mqtt_enabled:
-            return
-        if self.mqtt.connected:
-            if not self._mqtt_was_connected:
-                # Broker/HA came back (paho reconnects on its own): refresh discovery.
-                self._mqtt_was_connected = True
-                self.mqtt.publish_discovery(
-                    {cam: cfg.get("name", cam) for cam, cfg in self.cameras.items()}
-                )
-            return
-        self._mqtt_was_connected = False
-        if now - self._last_mqtt_attempt < 30.0:
-            return
-        self._last_mqtt_attempt = now
-        if self.mqtt.connect():
-            self._mqtt_was_connected = True
-            self.mqtt.publish_discovery(
-                {cam: cfg.get("name", cam) for cam, cfg in self.cameras.items()}
-            )
+        conditions = self._conditions()
+        relay_on = self.stairs.state == ON
+        levels: Dict[str, CameraLevel] = {}
+        estimates = {}
+        for cam, c in self.cfg.cameras.items():
+            reading = self.readings.get(cam)
+            if reading is None or now - reading.timestamp > 4 * self.cfg.loop_seconds + 5:
+                levels[cam] = CameraLevel(None, c.dark_threshold, c.bright_threshold)
+                continue
+            est = self.estimator.estimate(cam, reading.timestamp, reading.luma, relay_on, conditions)
+            estimates[cam] = est
+            levels[cam] = CameraLevel(est.ambient, c.dark_threshold, c.bright_threshold)
+            self._log_sample(cam, now, reading, relay_on, conditions)
 
-    def _outage_cycle(
-        self,
-        cycle_start: float,
-        failures: list,
-        solar: Any,
-        outdoor: Any,
-        dry_run: bool,
-    ) -> Dict[str, Any]:
-        """No staircase frames: keep the night safety floor instead of doing nothing."""
-        decisions = self.safety.evaluate_outage(solar, now=cycle_start)
-        person = self.person_tracker.last
+        snap = self.presence.snapshot()
+        solar_ok = bool(self.solar and self.solar.data_available)
+        decision = self.controller.decide(Inputs(
+            now=now,
+            cameras=levels,
+            presence_known=snap.known,
+            occupied_now=snap.occupied_now,
+            seconds_since_person=snap.seconds_since_last,
+            relay_state=self.stairs.state,
+            sun_elevation=self.solar.sun_elevation if solar_ok else None,
+            manual_change_at=None if self.dry_run else self.stairs.manual_change_at,
+        ))
 
-        if decisions is None:
-            print(
-                f"[{time.strftime('%X')}] ⚠️  No staircase camera frames "
-                f"(failed: {', '.join(failures)}); holding current switch state"
-            )
-            payload: Dict[str, Any] = {
-                "timestamp": round(cycle_start, 2),
-                "mode": "OUTAGE_HOLD",
-                "reason": "No camera data during daylight; holding current state",
-                "desired_state": self.safety.staircase.state,
-                "desired_entrance_state": self.safety.entrance.state,
-                "switch_state": self.safety.staircase.state,
-                "entrance_state": self.safety.entrance.state,
-                "luma": 0.0,
-                "ambient_luma": 0.0,
-                "outdoor_brightness": round(outdoor.brightness_index, 4),
-                "ml_prediction": "UNKNOWN",
-                "ml_confidence": 0.0,
-                "ml_source": "none",
-                "person_present": bool(person.is_present) if person else True,
-                "person_seconds_since": round(person.seconds_since_last, 1) if person else 0.0,
-                "person_cameras": list(person.cameras_with_person) if person else [],
-                "person_stale": True,
-                "is_night": self.safety.is_night_period(cycle_start, solar),
-                "solar_data_ok": solar.data_available,
-                "fault_detected": True,
-                "fault_message": f"camera unavailable: {', '.join(failures)}",
-                "camera_failures": failures,
-                "actuation": {},
-                "dry_run": dry_run,
-            }
-            for camera_id, cfg in self.cameras.items():
-                payload[f"luma_{slug(cfg.get('camera_id', camera_id))}"] = 0.0
-        else:
-            actuation = self.safety.actuate(
-                decisions, 0.0, dry_run=dry_run, now=cycle_start
-            )
-            faults = self.safety.check_verification(None, now=cycle_start)
-            fault = self.safety.fault_status()
-            if faults:
-                fault = {"fault_detected": True, "fault_message": "; ".join(faults)}
-            fault["fault_detected"] = True
-            fault["fault_message"] = (
-                (fault.get("fault_message") or "")
-                + ("; " if fault.get("fault_message") else "")
-                + f"camera unavailable: {', '.join(failures)}"
-            )
-            payload = {
-                "timestamp": round(cycle_start, 2),
-                "mode": decisions["staircase"].mode,
-                "entrance_mode": decisions["entrance"].mode,
-                "reason": decisions["staircase"].reason,
-                "entrance_reason": decisions["entrance"].reason,
-                "desired_state": decisions["staircase"].desired_state,
-                "desired_entrance_state": decisions["entrance"].desired_state,
-                "switch_state": self.safety.staircase.state,
-                "entrance_state": self.safety.entrance.state,
-                "luma": 0.0,
-                "ambient_luma": 0.0,
-                "outdoor_brightness": round(outdoor.brightness_index, 4),
-                "ml_prediction": "UNKNOWN",
-                "ml_confidence": 0.0,
-                "ml_source": "none",
-                "person_present": bool(person.is_present) if person else True,
-                "person_seconds_since": round(person.seconds_since_last, 1) if person else 0.0,
-                "person_cameras": list(person.cameras_with_person) if person else [],
-                "person_stale": True,
-                "is_night": True,
-                "solar_data_ok": solar.data_available,
-                "fault_detected": fault["fault_detected"],
-                "fault_message": fault["fault_message"],
-                "camera_failures": failures,
-                "actuation": actuation,
-                "dry_run": dry_run,
-            }
+        command = self._actuate(self.stairs, decision.desired, now, learn=True)
+        entrance_cmd = None
+        if self.entrance is not None and not self.entrance.manual_active(
+                self.cfg.manual_override_seconds):
+            entrance_cmd = self._actuate(self.entrance, decision.entrance_desired, now, learn=False)
 
-        self.mqtt.publish_state(payload)
-        with self._state_lock:
-            self.last_cycle = payload
-        self._log_cycle(payload, decisions or {})
-        self._maybe_retrain(cycle_start)
+        payload = self._payload(now, decision, snap, estimates, command, entrance_cmd)
+        self._log(now, decision, snap, estimates, command, payload)
+        if self.telemetry is not None:
+            self.telemetry.publish(payload)
+        self._maybe_retrain(now)
         return payload
+
+    def _actuate(self, relay: Relay, desired: str, now: float, learn: bool) -> Optional[str]:
+        if desired not in (ON, OFF) or desired == relay.state or relay.in_cooldown():
+            return None               # KEEP, already there, or cooling down
+        if self.dry_run:
+            return f"would turn {desired}"
+        if relay.command(desired):
+            if learn:
+                self.estimator.transition(now, desired == ON, learn=True)
+            return f"turned {desired}"
+        return f"FAILED to turn {desired}: {relay.last_error}"
+
+    def _log_sample(self, cam: str, now: float, reading: Reading, relay_on: bool, conditions) -> None:
+        if self.stairs.state not in (ON, OFF) or self.stairs._pending is not None:
+            return                    # relay state not trustworthy: not a clean label
+        if now - self._sample_at.get(cam, 0.0) < self.cfg.sample_interval_seconds:
+            return
+        self._sample_at[cam] = now
+        self.estimator.store.add_sample(reading.timestamp, cam, reading.luma, relay_on,
+                                        self.estimator.near_transition(now), conditions)
+
+    def _payload(self, now, decision, snap, estimates, command, entrance_cmd) -> dict:
+        from settings import slug
+        payload = {
+            "timestamp": now,
+            "mode": decision.mode,
+            "reason": decision.reason,
+            "desired": decision.desired,
+            "relay": self.stairs.state,
+            "command": command,
+            "entrance_desired": decision.entrance_desired,
+            "entrance_relay": self.entrance.state if self.entrance else None,
+            "entrance_command": entrance_cmd,
+            "is_night": decision.is_night,
+            "levels": decision.levels,
+            "presence_known": snap.known,
+            "presence_source": snap.reason,
+            "occupied_now": snap.occupied_now,
+            "seconds_since_person": None if snap.seconds_since_last == NEVER
+            else round(snap.seconds_since_last, 1),
+            "person_cameras": snap.cameras_now,
+            "sun_elevation": self.solar.sun_elevation if self.solar else None,
+            "pv_watts": self.solar.pv_watts if self.solar else None,
+            "outdoor": self.outdoor,
+            "fault": "; ".join(f for f in (self.stairs.fault,
+                                           self.entrance.fault if self.entrance else "") if f),
+            "camera_errors": dict(self.meter.last_error),
+            "dry_run": self.dry_run,
+        }
+        info = self.estimator.info()
+        for cam in self.cfg.cameras:
+            s = slug(cam)
+            est = estimates.get(cam)
+            payload[f"luma_{s}"] = round(est.measured, 4) if est else None
+            payload[f"ambient_{s}"] = round(est.ambient, 4) if est else None
+            payload[f"ambient_source_{s}"] = est.source if est else None
+            payload[f"model_mae_{s}"] = info[cam]["model"].get("holdout_mae")
+        return payload
+
+    def _log(self, now, decision, snap, estimates, command, payload) -> None:
+        changed = (decision.mode != self._last_mode
+                   or (command is not None and command != self._last_command))
+        self._last_command = command
+        if changed or now - self._last_log >= LOG_EVERY:
+            self._last_log = now
+            amb = " ".join(
+                f"{cam}={e.ambient:.3f}{'*' if e.source != 'measured' else ''}"
+                for cam, e in estimates.items()
+            ) or "no-camera"
+            if not snap.known:
+                person = "BLIND"
+            elif snap.occupied_now:
+                person = "now:" + ",".join(snap.cameras_now)
+            elif snap.seconds_since_last != NEVER:
+                person = f"{snap.seconds_since_last:.0f}s ago"
+            else:
+                person = "none"
+            log(f"[{decision.mode}] stairs={self.stairs.state}->{decision.desired}"
+                f"{' (' + command + ')' if command else ''} | ambient {amb} | person {person}"
+                f" via {snap.reason or 'n/a'} | {decision.reason}")
+        if changed or now - self._last_decision_log >= DECISION_LOG_EVERY:
+            self._last_decision_log = now
+            self.estimator.store.add_decision(
+                now, decision.mode, decision.desired, self.stairs.state, command, decision.reason,
+                snap.known, snap.occupied_now,
+                None if snap.seconds_since_last == NEVER else snap.seconds_since_last, payload)
+        self._last_mode = decision.mode
+
+    # -------------------------------------------------------------- retrain
 
     def _maybe_retrain(self, now: float) -> None:
+        lt = time.localtime(now)
+        if lt.tm_hour != self.cfg.retrain_hour or lt.tm_yday == self._last_retrain_day:
+            return
         if self._retrain_thread is not None and self._retrain_thread.is_alive():
             return
-        if self.classifier.retrain_due(now):
-            # Fitting GBDTs and permutation importance takes seconds; never block the
-            # 1 Hz control loop (a manual correction forces an immediate retrain).
-            def _train() -> None:
-                try:
-                    result = self.classifier.retrain()
-                    trained = [cam for cam, info in result.items() if info.get("trained")]
-                    if trained:
-                        print(f"[{time.strftime('%X')}] [ML] Retrained: {', '.join(trained)}")
-                except Exception as exc:
-                    print(f"[ML] Retrain failed: {exc}")
+        self._last_retrain_day = lt.tm_yday
 
-            self._retrain_thread = threading.Thread(
-                target=_train, name="ml-retrain", daemon=True
-            )
-            self._retrain_thread.start()
-
-        if now - self._last_prune > 86400.0:
-            self._last_prune = now
+        def work() -> None:
             try:
-                pruned = self.classifier.prune()
-                if pruned:
-                    print(f"[ML] Pruned {pruned} samples older than retention window")
+                now_ts = time.time()
+                self.estimator.store.prune(now_ts - self.cfg.retention_days * 86400,
+                                           now_ts - DECISION_RETENTION_DAYS * 86400)
+                result = self.estimator.retrain(self.cfg.retention_days, self.cfg.min_training_samples)
+                log(f"retrain: {result}")
             except Exception as exc:
-                print(f"[ML] Prune failed: {exc}")
+                log(f"retrain failed: {exc}")
 
-    # ----------------------------------------------------------------- main loop
+        self._retrain_thread = threading.Thread(target=work, name="retrain", daemon=True)
+        self._retrain_thread.start()
+
+    # ----------------------------------------------------------------- run
 
     def run(self) -> None:
-        print("=" * 78)
-        print("🪜 VAIL multi-camera adaptive staircase lighting (v2)")
-        print(f"Cameras: {', '.join(self.cameras)}")
-        print(f"Outdoor reference: {self.outdoor_ref.camera_id}")
-        print(f"Staircase switch: {self.safety.staircase.entity_id}")
-        print(f"Entrance switch:  {self.safety.entrance.entity_id} ({self.safety.entrance_rule})")
-        print(f"Poll interval: {self.poll_interval:.1f}s | ML retrain: "
-              f"{self.classifier.retrain_interval_seconds / 3600.0:.1f}h")
-        if self.correction_server is not None:
-            print(f"Correction API: http://0.0.0.0:{self.correction_server.port}")
-        print("=" * 78)
-
+        log(f"starting ({'DRY RUN' if self.dry_run else 'LIVE'}) with cameras "
+            f"{', '.join(self.cfg.cameras)}")
+        self.start()
         while self.running:
             started = time.time()
+            self.presence.wake.clear()      # clear before the cycle: no lost wake-ups
             try:
-                self.single_cycle(dry_run=False)
-            except Exception as exc:
-                print(f"[{time.strftime('%X')}] ⚠️  Cycle error: {exc}")
-            elapsed = time.time() - started
-            time.sleep(max(0.1, self.poll_interval - elapsed))
+                self.cycle()
+            except Exception as exc:  # one bad cycle must not kill the daemon
+                log(f"cycle error: {exc!r}")
+            remaining = max(0.0, self.cfg.loop_seconds - (time.time() - started))
+            # A presence change wakes us at once; otherwise tick every loop_seconds.
+            self.presence.wake.wait(timeout=remaining)
 
-        self.shutdown()
+    def start(self) -> None:
+        cfg = self.cfg
+        self.presence.start(cfg.mqtt_broker, cfg.mqtt_port, cfg.mqtt_username, cfg.mqtt_password)
+        if not self.dry_run:
+            from telemetry import Telemetry
+            self.telemetry = Telemetry(cfg.mqtt_broker, cfg.mqtt_port, cfg.mqtt_username,
+                                       cfg.mqtt_password, cfg.discovery_prefix, cfg.state_prefix,
+                                       {cam: c.name for cam, c in cfg.cameras.items()})
 
     def shutdown(self) -> None:
         self.running = False
-        if self.correction_server is not None:
-            self.correction_server.stop()
-        if self.mqtt_enabled:
-            self.mqtt.disconnect()
-        if self._retrain_thread is not None and self._retrain_thread.is_alive():
-            # Let an in-flight retrain finish so it cannot write into a torn-down store.
-            self._retrain_thread.join(timeout=120.0)
-        print("Service cleanly exited.")
-
-    # -------------------------------------------------------------- calibration
-
-    def write_calibration_frames(self, output_dir: str = CALIBRATION_DIR) -> Dict[str, str]:
-        """Dump snapshots with ROIs drawn on them so config ROIs can be verified."""
-        from PIL import ImageDraw
-
-        os.makedirs(output_dir, exist_ok=True)
-        written: Dict[str, str] = {}
-
-        targets = [
-            (
-                self.outdoor_ref.camera_id,
-                [
-                    (self.outdoor_ref.sky_roi, "sky_roi", "yellow"),
-                    (self.outdoor_ref.ground_roi, "ground_roi", "cyan"),
-                ],
-            )
-        ]
-        for camera_id, cfg in self.cameras.items():
-            targets.append(
-                (
-                    cfg.get("camera_id", camera_id),
-                    [
-                        (cfg.get("stair_roi", [40, 60, 400, 520]), "stair_roi", "red"),
-                        (cfg.get("window_roi", [20, 20, 100, 100]), "window_roi", "cyan"),
-                    ],
-                )
-            )
-
-        for camera_id, rois in targets:
-            image = self.camera_reader.frame_as_image(camera_id)
-            if image is None:
-                print(f"[CALIBRATE] {camera_id}: no snapshot available")
-                continue
-            draw = ImageDraw.Draw(image)
-            width, height = image.size
-            for roi, label, colour in rois:
-                x, y, rw, rh = (int(v) for v in roi)
-                draw.rectangle([x, y, x + rw, y + rh], outline=colour, width=3)
-                draw.text((max(0, x) + 4, max(0, y) + 4), label, fill=colour)
-                if x < 0 or y < 0 or x + rw > width or y + rh > height:
-                    print(
-                        f"[CALIBRATE] {camera_id}: {label} {roi} exceeds frame "
-                        f"{width}x{height} and will be clamped"
-                    )
-            path = os.path.join(output_dir, f"{camera_id}.jpg")
-            image.save(path, quality=90)
-            written[camera_id] = path
-            print(f"[CALIBRATE] {camera_id} ({width}x{height}) -> {path}")
-        return written
+        self.presence.wake.set()
+        self.presence.stop()
+        if self.telemetry is not None:
+            self.telemetry.stop()
+        if self._retrain_thread is not None:
+            self._retrain_thread.join(timeout=30)
+        self.estimator.store.close()
 
 
-def main() -> None:
-    args = sys.argv[1:]
-    config_path = next((arg for arg in args if not arg.startswith("-")), "config.yaml")
-    service = LightsAndCameraService(config_path)
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("config", nargs="?", default=os.path.join(HERE, "config.yaml"))
+    parser.add_argument("--dry-run", action="store_true", help="never command relays")
+    parser.add_argument("--once", action="store_true", help="run one cycle, print it, exit")
+    args = parser.parse_args(argv)
 
-    if "--calibrate" in args:
-        service.write_calibration_frames()
+    cfg = settings_mod.load(args.config)
+    service = Service(cfg, dry_run=args.dry_run or args.once)
+
+    if args.once:
+        import json
+        service.start()
+        time.sleep(2.0)                      # let MQTT connect and retained topics arrive
+        print(json.dumps(service.cycle(), indent=2, default=str))
+        print(json.dumps(service.estimator.info(), indent=2, default=str))
         service.shutdown()
-        return
+        return 0
 
-    if "--once" in args:
-        dry_run = "--actuate" not in args
-        payload = service.single_cycle(dry_run=dry_run)
-        print(json.dumps(payload, indent=2, default=str))
+    def stop(signum, frame):
+        # Only flip a flag: logging or Event.set() here can deadlock on locks held by
+        # the interrupted main thread. The loop notices within loop_seconds.
+        service.running = False
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        service.run()
+    finally:
         service.shutdown()
-        return
-
-    service.run()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
