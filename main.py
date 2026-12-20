@@ -20,6 +20,7 @@ and publishes no MQTT telemetry. It can run alongside the live service as a shad
 """
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -442,6 +443,14 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     cfg = settings_mod.load(args.config)
+    # The kernel releases the lock on exit, including a crash or systemd restart.
+    if not (args.dry_run or args.once):
+        Path(cfg.data_dir).mkdir(parents=True, exist_ok=True)
+        lock = (Path(cfg.data_dir) / "controller.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("a live controller already owns this data directory")
     service = Service(cfg, dry_run=args.dry_run or args.once)
 
     if args.once:
