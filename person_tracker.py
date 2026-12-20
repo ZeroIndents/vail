@@ -10,12 +10,14 @@ never be read as "the stairs are empty" and must not switch the lights off.
 """
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 import requests
 
 NOBODY_SECONDS = 9999.0
+RECENT_EVENT_LIMIT = 20
 
 
 @dataclass
@@ -51,15 +53,15 @@ class PersonTracker:
         self.camera_ids = list(camera_ids)
         self.timeout = timeout
         self.cache_seconds = cache_seconds
-        self.session = requests.Session()
+        self._sessions = {camera_id: requests.Session() for camera_id in self.camera_ids}
         self._last: Optional[PersonState] = None
         self._last_at = 0.0
 
-    def _get_events(self, camera_id: str, params: dict) -> Optional[list]:
+    def _get_events(self, camera_id: str) -> Optional[list]:
         try:
-            resp = self.session.get(
+            resp = self._sessions[camera_id].get(
                 f"{self.api_url}/api/events",
-                params={"cameras": camera_id, "labels": "person", **params},
+                params={"cameras": camera_id, "labels": "person", "limit": RECENT_EVENT_LIMIT},
                 timeout=self.timeout,
             )
             if resp.status_code != 200:
@@ -71,36 +73,37 @@ class PersonTracker:
 
     def camera_seconds_since_person(self, camera_id: str) -> Optional[float]:
         """Seconds since the last person on this camera; 0 if in progress, None on error."""
-        in_progress = self._get_events(camera_id, {"in_progress": 1, "limit": 20})
-        if in_progress is None:
+        # Frigate 0.18 can stall on the in_progress filter. The regular event list
+        # includes active events, which have an explicit null end_time.
+        events = self._get_events(camera_id)
+        if events is None:
             return None
-        if in_progress:
-            return 0.0
-
-        recent = self._get_events(camera_id, {"limit": 1})
-        if recent is None:
-            return None
-        if not recent:
-            return NOBODY_SECONDS
-
-        event = recent[0]
-        last_seen = event.get("end_time") or event.get("start_time")
-        if not last_seen:
-            # A person is tracked but the event has no timestamp yet.
-            return 0.0
-        try:
-            return max(0.0, time.time() - float(last_seen))
-        except (TypeError, ValueError):
-            return None
+        now = time.time()
+        last_seen = None
+        for event in events:
+            if not isinstance(event, dict):
+                return None
+            if event.get("false_positive") is True:
+                continue
+            if "end_time" in event and event["end_time"] is None:
+                return 0.0
+            try:
+                seen_at = float(event.get("end_time") or event.get("start_time"))
+            except (TypeError, ValueError):
+                return None
+            if last_seen is None or seen_at > last_seen:
+                last_seen = seen_at
+        return NOBODY_SECONDS if last_seen is None else max(0.0, now - last_seen)
 
     def check_any_camera(self, hold_seconds: float = 120.0) -> PersonState:
         now = time.time()
         if self._last is not None and (now - self._last_at) <= self.cache_seconds:
             return self._last
 
-        per_camera: Dict[str, Optional[float]] = {
-            cam: self.camera_seconds_since_person(cam) for cam in self.camera_ids
-        }
+        # One slow camera should cost at most one request timeout per presence check.
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(self.camera_ids)))) as pool:
+            ages = pool.map(self.camera_seconds_since_person, self.camera_ids)
+            per_camera = dict(zip(self.camera_ids, ages))
         measured = {cam: secs for cam, secs in per_camera.items() if secs is not None}
         healthy = len(measured) == len(self.camera_ids)
 

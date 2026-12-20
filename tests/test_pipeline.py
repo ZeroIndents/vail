@@ -321,6 +321,23 @@ class PersonTrackerTests(unittest.TestCase):
 
         self.tracker = PersonTracker("http://127.0.0.1:9", ["a", "b", "c"])
 
+    def test_recent_event_list_finds_active_person_behind_newer_ended_event(self):
+        from unittest.mock import Mock
+
+        now = time.time()
+        session = self.tracker._sessions["a"]
+        session.get = Mock()
+        response = session.get.return_value
+        response.status_code = 200
+        response.json.return_value = [
+            {"start_time": now - 10, "end_time": now - 5},
+            {"start_time": now - 60, "end_time": None},
+        ]
+
+        self.assertEqual(self.tracker.camera_seconds_since_person("a"), 0.0)
+        session.get.assert_called_once()
+        self.assertNotIn("in_progress", session.get.call_args.kwargs["params"])
+
     def test_partial_camera_failure_assumes_occupancy(self):
         values = {"a": 500.0, "b": None, "c": 500.0}
         self.tracker.camera_seconds_since_person = lambda cam: values[cam]
