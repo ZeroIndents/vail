@@ -78,6 +78,7 @@ class LightMeter:
         self.session = requests.Session()
         self._masks: Dict[Tuple[str, int, int, int], np.ndarray] = {}
         self._expected_aspect: Dict[str, float] = {}
+        self._detecting = set()
         self._camera_fps: Dict[str, float] = {}
         self._stats_at = 0.0
         self._stats_ok_at = 0.0
@@ -124,11 +125,18 @@ class LightMeter:
             self._camera_fps = {
                 cam: float((info or {}).get("camera_fps") or 0.0) for cam, info in cams.items()
             }
+            self._detecting = {
+                cam for cam, info in cams.items() if info and info.get("detection_enabled") is True
+                and float(info.get("process_fps") or 0) >= 1
+            }
             self._stats_ok_at = now
         except (requests.Timeout, requests.ConnectionError):
             self._network_error(now)
         except Exception:
             pass
+
+    def detection_live(self, camera_id: str, now: float) -> bool:
+        return camera_id in self._detecting and self.camera_live(camera_id, now)
 
     def camera_live(self, camera_id: str, now: Optional[float] = None) -> bool:
         """Fail closed: unknown or stale stats mean "not live"."""

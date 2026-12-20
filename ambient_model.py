@@ -11,8 +11,9 @@ Two learners, per camera:
     switch with the median luma 5–15 s after it. The difference is the bulbs' real
     contribution at that moment. The cameras use auto-exposure, so that contribution
     depends on the scene brightness. Each measurement is therefore stored with the
-    luma seen *with the lights on*, and the gain for a current ON-luma is the median of
-    the nearest stored measurements.
+    luma seen *with the lights on*, and for nearby observations bracketing the current
+    ON-luma we infer the OFF-luma directly from the paired readings. Outside that
+    range, fall back to subtracting the local median gain.
 
 ``AmbientRegressor``
     A ``HistGradientBoostingRegressor`` predicts the lights-OFF stair luma from outdoor
@@ -271,7 +272,16 @@ class BulbGainLearner:
         if not self.samples:
             return self.initial_gain
         ranked = sorted(self.samples, key=lambda s: abs(s[0] - on_luma))
-        return float(np.median([g for _, g in ranked[:GAIN_NEIGHBOURS]]))
+        nearest = ranked[:GAIN_NEIGHBOURS]
+        # With auto-exposure a change in ON luma can be almost entirely a
+        # change in gain. Subtracting a nearby gain can then invent darkness
+        # (even zero), or daylight. Interpolate paired OFF observations only
+        # inside local support. Keep the original fallback for extrapolation.
+        if (len(nearest) == GAIN_NEIGHBOURS and
+                min(x for x, _ in nearest) <= on_luma <= max(x for x, _ in nearest)):
+            off = float(np.median([x - g for x, g in nearest]))
+            return max(0.0, on_luma - off)
+        return float(np.median([g for _, g in nearest]))
 
     def as_dict(self) -> dict:
         return {"measurements": len(self.samples), "initial_gain": self.initial_gain}
@@ -343,7 +353,15 @@ class AmbientRegressor:
         # identical, so a row-wise split would grade the model on its own training data.
         n_hold = max(1, int(round(len(unique_days) * 0.25)))
         hold = np.isin(days, unique_days[-n_hold:])
-        params = dict(max_iter=300, learning_rate=0.05, min_samples_leaf=40, random_state=0)
+        # The initial OFF windows can have hundreds of highly correlated
+        # frames from just two days. Limit boosting rounds in this regime.
+        # A few days of samples let the seasonal features memorize dates.
+        # Keep the old input shape so saved models remain readable.
+        seasonal = len(unique_days) - n_hold >= 30
+        if not seasonal:
+            X[:, -2:] = 0
+        rounds = 100 if not seasonal or int((~hold).sum()) < 1000 else 300
+        params = dict(max_iter=rounds, learning_rate=0.05, min_samples_leaf=40, random_state=0)
         with threadpool_limits(limits=2):   # do not starve Frigate on a loaded host
             median = HistGradientBoostingRegressor(loss="absolute_error", **params)
             quant = HistGradientBoostingRegressor(loss="quantile", quantile=self.quantile, **params)
@@ -356,6 +374,7 @@ class AmbientRegressor:
             result = {
                 "holdout_mae": round(holdout_mae, 4),
                 "quantile_coverage": round(coverage, 3),
+                "max_iter": rounds, "seasonal": seasonal,
                 "train_rows": int((~hold).sum()),
                 "holdout_rows": int(hold.sum()),
                 "days": len(unique_days),
@@ -382,7 +401,10 @@ class AmbientRegressor:
             if self.quantile_model is None or not self.metrics.get("accepted"):
                 return None
             median_model, quantile_model = self.median_model, self.quantile_model
+            seasonal = self.metrics.get("seasonal", True)
         X = np.array([feature_vector(conditions, when)], dtype=float)
+        if not seasonal:
+            X[:, -2:] = 0
         return float(median_model.predict(X)[0]), float(quantile_model.predict(X)[0])
 
 

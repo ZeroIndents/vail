@@ -95,6 +95,7 @@ class Settings:
 
     loop_seconds: float = 2.0
     occupancy_hold_seconds: float = 120.0
+    daytime_dark_occupancy: bool = False
     dark_dwell_seconds: float = 20.0
     bright_dwell_seconds: float = 180.0
     min_on_seconds: float = 60.0
@@ -248,6 +249,7 @@ def load(path: str) -> Settings:
         morning_off_min=_hhmm(sc.get("morning_off", "06:15"), "schedule.morning_off"),
         loop_seconds=num(po, "loop_seconds", 2.0, 0.2),
         occupancy_hold_seconds=num(po, "occupancy_hold_seconds", 120),
+        daytime_dark_occupancy=po.get("daytime_dark_occupancy") is True,
         dark_dwell_seconds=num(po, "dark_dwell_seconds", 20),
         bright_dwell_seconds=num(po, "bright_dwell_seconds", 180),
         min_on_seconds=num(po, "min_on_seconds", 60),

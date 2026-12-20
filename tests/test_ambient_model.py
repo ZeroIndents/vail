@@ -302,3 +302,18 @@ def test_estimator_learned_gain_ignores_model(tmp_path, trained):
     est = e.estimate("cam", T, 0.40, True, cond(0))
     assert est.source == "gain" and est.ambient == pytest.approx(0.30)
     assert est.model_median is not None and est.model_low is not None
+
+
+def test_paired_luma_interpolation_and_extrapolation():
+    g = BulbGainLearner(0.14)
+    # Nearby ON values differ, but OFF values are consistently 0.01.
+    for on in (0.05, 0.06, 0.08, 0.09, 0.10):
+        g.samples.append((on, on - 0.01))
+    assert 0.061 - g.gain_for(0.061) == pytest.approx(0.01)
+    assert g.gain_for(0.2) == pytest.approx(0.07)
+    assert g.gain_for(0.04) == pytest.approx(0.07)
+
+
+def test_small_training_window_limits_boosting(trained):
+    assert trained.metrics["max_iter"] == 100
+    assert trained.median_model.max_iter == trained.quantile_model.max_iter == 100

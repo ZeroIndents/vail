@@ -47,6 +47,31 @@ def test_in_zone_person_counts(tr):
     assert tr.wake.is_set()
 
 
+def test_frigate_websocket_wakes_when_person_enters_stair_zone(tr):
+    tr.handle_websocket_message(json.dumps({"topic": "events", "payload": json.dumps(ev(zones=()))}))
+    assert not tr.wake.is_set()
+
+    entered = ev("update")
+    tr.handle_websocket_message(json.dumps({"topic": "events", "payload": json.dumps(entered)}))
+
+    assert tr.wake.is_set()
+    assert tr.snapshot().occupied_now
+
+
+def test_detection_is_recorded_once_with_frame_and_receipt_time(tr, clk):
+    entered = ev("update")
+    entered["after"]["frame_time"] = clk.t - 0.5
+    wire = json.dumps({"topic": "events", "payload": json.dumps(entered)})
+    tr.handle_websocket_message(wire)
+    tr.handle_websocket_message(wire)
+
+    assert tr.snapshot(consume_detections=True).detections == [{
+        "camera": "cam1", "zone": "zone1", "source": "websocket",
+        "frame_at": clk.t - 0.5, "received_at": clk.t,
+    }]
+    assert not tr.snapshot(consume_detections=True).detections
+
+
 def test_never_seen(tr):
     s = tr.snapshot()
     assert not s.occupied_now and s.seconds_since_last == NEVER
@@ -259,6 +284,21 @@ def test_rest_keeps_active_listed_as_open(tr, clk):
     tr.handle_event(ev(oid="r1"))
     clk.t += 60
     tr.apply_rest_events("cam1", "zone1", [rest(oid="r1")], clk.t)
+    assert tr.snapshot().occupied_now
+
+
+@pytest.mark.parametrize("kind", ["update", "end"])
+def test_rest_does_not_restore_occupancy_after_websocket_exit(tr, clk, kind):
+    tr.handle_event(ev(oid="r1"), source="websocket")
+    assert tr.snapshot().occupied_now
+    tr.handle_event(ev(kind, oid="r1", zones=()), source="websocket")
+    for _ in range(70):
+        clk.t += 2
+        tr.apply_rest_events("cam1", "zone1", [rest(oid="r1")], clk.t)
+    assert not tr.snapshot().occupied_now
+    assert tr.snapshot().seconds_since_last == 140
+
+    tr.handle_event(ev("update", oid="r1"), source="websocket")
     assert tr.snapshot().occupied_now
 
 

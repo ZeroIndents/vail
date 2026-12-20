@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Staircase lighting daemon, v3 (event-driven).
 
-Loop: wake on a presence change (Frigate MQTT) or every ``policy.loop_seconds``.
+Loop: wake on a Frigate person event or every ``policy.loop_seconds``.
 Each cycle:
 
 1. refresh sun/PV (every ``home_assistant.poll_seconds``) and the outdoor camera;
@@ -20,13 +20,19 @@ and publishes no MQTT telemetry. It can run alongside the live service as a shad
 """
 
 import argparse
+import json
 import os
 import signal
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Dict, Optional
 
+# Single-frame boosting inference otherwise spins up an OpenMP team on every event.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import traffic
 import settings as settings_mod
 from ambient_model import AmbientEstimator
 from controller import KEEP, OFF, ON, CameraLevel, Controller, Inputs
@@ -50,6 +56,7 @@ class Service:
         self.cfg = cfg
         self.dry_run = dry_run
         self.running = True
+        self.status_file = Path(cfg.data_dir) / "controller-status.json"
 
         self.meter = LightMeter(cfg.frigate_url, cfg.frigate_timeout, cfg.snapshot_height)
         self.presence = PresenceTracker(
@@ -69,6 +76,7 @@ class Service:
             evening_on_min=cfg.evening_on_min,
             morning_off_min=cfg.morning_off_min,
             occupancy_hold=cfg.occupancy_hold_seconds,
+            daytime_dark_occupancy=cfg.daytime_dark_occupancy,
             dark_dwell=cfg.dark_dwell_seconds,
             bright_dwell=cfg.bright_dwell_seconds,
             min_on=cfg.min_on_seconds,
@@ -93,9 +101,11 @@ class Service:
         self._sample_at: Dict[str, float] = {}
         self._last_log = self._last_decision_log = 0.0
         self._last_mode = ""
-        self._last_command: Optional[str] = None
         self._retrain_thread: Optional[threading.Thread] = None
         self._last_retrain_day = -1
+        self.traffic_model = None
+        self._report_at = 0
+        self._report_worker = None
         self._last_relay_state = "unknown"
 
     # ------------------------------------------------------------- sources
@@ -159,13 +169,14 @@ class Service:
 
     # --------------------------------------------------------------- cycle
 
-    def cycle(self) -> dict:
+    def cycle(self, *, refresh_sources: bool = True) -> dict:
         now = time.time()
-        self._refresh_solar(now)
-        self._refresh_outdoor(now)
-        self._refresh_light(now)
-        self.presence.poll_rest(fallback_interval=self.cfg.loop_seconds)
-        self._refresh_relays(now)
+        if refresh_sources:
+            self._refresh_solar(now)
+            self._refresh_outdoor(now)
+            self._refresh_light(now)
+            self.presence.poll_rest(fallback_interval=self.cfg.loop_seconds)
+            self._refresh_relays(now)
 
         conditions = self._conditions()
         relay_on = self.stairs.state == ON
@@ -179,11 +190,20 @@ class Service:
             est = self.estimator.estimate(cam, reading.timestamp, reading.luma, relay_on, conditions)
             estimates[cam] = est
             levels[cam] = CameraLevel(est.ambient, c.dark_threshold, c.bright_threshold)
-            self._log_sample(cam, now, reading, relay_on, conditions)
+            if refresh_sources:
+                self._log_sample(cam, now, reading, relay_on, conditions)
 
-        snap = self.presence.snapshot()
+        snap = self.presence.snapshot(consume_detections=True)
         solar_ok = bool(self.solar and self.solar.data_available)
+        checked = time.time()
+        detection_live = (snap.reason in ("frigate-websocket + REST", "mqtt")
+                          and checked - now < 10 and not self.stairs.last_error
+                          and self.stairs.state in (ON, OFF)
+                          and all(self.meter.detection_live(cam, checked) for cam in levels))
         decision = self.controller.decide(Inputs(
+            detection_live=detection_live,
+            sky_luma=conditions["sky_luma"],
+            ground_luma=conditions["ground_luma"],
             now=now,
             cameras=levels,
             presence_known=snap.known,
@@ -193,23 +213,71 @@ class Service:
             sun_elevation=self.solar.sun_elevation if solar_ok else None,
             manual_change_at=None if self.dry_run else self.stairs.manual_change_at,
         ))
+        probability, extend = traffic.assess(self.traffic_model, now, snap.seconds_since_last)
+        if (extend and relay_on and decision.desired == OFF and decision.mode == "VACANT"
+                and not snap.occupied_now and snap.known and detection_live):
+            decision.desired = ON
+            decision.mode = "TRAFFIC_HOLD"
+            decision.reason = "Likely return within 30 seconds of vacancy timeout"
+        decided_at = time.time()
 
-        command = self._actuate(self.stairs, decision.desired, now, learn=True)
+        command = self._actuate(
+            self.stairs, decision.desired, now, learn=True,
+            occupied=snap.occupied_now and decision.mode == "OCCUPANCY",
+        )
+        command_finished_at = time.time() if command else None
         entrance_cmd = None
         if self.entrance is not None and not self.entrance.manual_active(
                 self.cfg.manual_override_seconds):
             entrance_cmd = self._actuate(self.entrance, decision.entrance_desired, now, learn=False)
 
         payload = self._payload(now, decision, snap, estimates, command, entrance_cmd)
+        payload.update({
+            "detection_live": detection_live,
+            "decided_at": decided_at,
+            "return_probability_30s": probability,
+            "traffic_validated": bool(self.traffic_model and self.traffic_model["validated"]),
+            "detections": snap.detections,
+            "command_started_at": self.stairs.last_command_at if command and not self.dry_run else None,
+            "command_finished_at": command_finished_at,
+            "entrance_command_started_at": self.entrance.last_command_at
+            if entrance_cmd and not self.dry_run else None,
+        })
         self._log(now, decision, snap, estimates, command, payload)
+        if not self.dry_run:
+            self._write_status(payload)
         if self.telemetry is not None:
             self.telemetry.publish(payload)
         self._maybe_retrain(now)
+        if not self.dry_run and now >= self._report_at and (
+                not self._report_worker or not self._report_worker.is_alive()):
+            self._report_at = now + 900
+            def update_reports():
+                try:
+                    self.traffic_model = traffic.refresh(self.cfg, log)
+                except Exception as exc:
+                    log("Traffic model update failed " + type(exc).__name__)
+            self._report_worker = threading.Thread(target=update_reports, daemon=True)
+            self._report_worker.start()
         return payload
 
-    def _actuate(self, relay: Relay, desired: str, now: float, learn: bool) -> Optional[str]:
-        if desired not in (ON, OFF) or desired == relay.state or relay.in_cooldown():
-            return None               # KEEP, already there, or cooling down
+    def _write_status(self, payload: dict) -> None:
+        pending = self.status_file.with_suffix(".tmp")
+        try:
+            pending.write_text(json.dumps(payload), encoding="utf-8")
+            pending.replace(self.status_file)
+        except OSError:
+            pass  # A diagnostics write failure must not stop light control.
+
+    def _actuate(self, relay: Relay, desired: str, now: float, learn: bool,
+                 occupied: bool = False) -> Optional[str]:
+        if desired not in (ON, OFF) or desired == relay.state:
+            return None
+        # A fresh arrival can reverse a successful OFF immediately. Failed ON
+        # attempts still back off and the controller still respects manual override.
+        reverse_off = occupied and desired == ON and relay.expected == OFF and not relay.last_error
+        if relay.in_cooldown() and not reverse_off:
+            return None
         if self.dry_run:
             return f"would turn {desired}"
         if relay.command(desired):
@@ -267,8 +335,8 @@ class Service:
 
     def _log(self, now, decision, snap, estimates, command, payload) -> None:
         changed = (decision.mode != self._last_mode
-                   or (command is not None and command != self._last_command))
-        self._last_command = command
+                   or command is not None or payload["entrance_command"] is not None
+                   or bool(snap.detections))
         if changed or now - self._last_log >= LOG_EVERY:
             self._last_log = now
             amb = " ".join(
@@ -323,21 +391,30 @@ class Service:
         log(f"starting ({'DRY RUN' if self.dry_run else 'LIVE'}) with cameras "
             f"{', '.join(self.cfg.cameras)}")
         self.start()
+        next_refresh = time.monotonic()
         while self.running:
-            started = time.time()
-            self.presence.wake.clear()      # clear before the cycle: no lost wake-ups
+            started = time.monotonic()
+            refresh_sources = started >= next_refresh
+            if refresh_sources:
+                next_refresh = started + self.cfg.loop_seconds
+            self.presence.wake.clear()      # the cycle sees every change made before this
+            # Act on an arrival before waiting for another round of camera requests.
+            if (refresh_sources and self.stairs.state == OFF and self.readings
+                    and self.presence.snapshot().occupied_now and self._last_mode == "VACANT"):
+                refresh_sources = False
+                next_refresh = started
             try:
-                self.cycle()
+                self.cycle(refresh_sources=refresh_sources)
             except Exception as exc:  # one bad cycle must not kill the daemon
                 log(f"cycle error: {exc!r}")
-            remaining = max(0.0, self.cfg.loop_seconds - (time.time() - started))
-            # A presence change wakes us at once; otherwise tick every loop_seconds.
+            remaining = max(0.0, next_refresh - time.monotonic())
             self.presence.wake.wait(timeout=remaining)
 
     def start(self) -> None:
         cfg = self.cfg
         if not cfg.mqtt_enabled:
-            log("MQTT disabled: presence from Frigate REST polling only, no HA telemetry")
+            log("Presence from Frigate WebSocket with REST fallback")
+            self.presence.start_websocket()
             return
         self.presence.start(cfg.mqtt_broker, cfg.mqtt_port, cfg.mqtt_username, cfg.mqtt_password)
         if not self.dry_run:

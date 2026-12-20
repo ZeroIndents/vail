@@ -194,3 +194,13 @@ def test_config_retry_throttled():
     m.fetch("cam")
     m.fetch("cam")
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("enabled,fps,live", [(True,10,True),(False,10,False),(True,0,False)])
+def test_detection_health(meter, enabled, fps, live):
+    info = {"camera_fps": 10, "process_fps": fps, "detection_enabled": enabled}
+    meter.session.get = lambda *a, **kw: Resp(data={"cameras": {"cam": info}})
+    now = time.time()+15
+    meter._refresh_stats(now)
+    assert meter.detection_live("cam", now) is live
+    assert not meter.detection_live("cam", now+60)

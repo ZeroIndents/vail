@@ -1,10 +1,11 @@
-"""Person presence on the staircase, pushed by Frigate over MQTT.
+"""Person presence on the staircase, pushed by Frigate over WebSocket or MQTT.
 
 Sources, in order of trust:
 
 1. ``frigate/events`` (new / update / end). A tracked object counts when it is a
    ``person``, has been confirmed by Frigate (``false_positive`` is false), scores at
    least ``min_score`` and its ``current_zones`` contains the camera's stairs zone.
+   With MQTT disabled, the Frigate WebSocket feeds the same event handler.
 2. ``frigate/<zone>/person``: Frigate's live count of people in the zone. This is a
    redundant signal that still works if one events message is lost.
 3. The REST events list (``limit=10``, never ``in_progress=1``, which hangs on Frigate
@@ -22,12 +23,17 @@ reacts at once instead of on its next 2 s tick.
 """
 
 import json
+import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import requests
+from websockets.exceptions import WebSocketException
+from websockets.sync.client import connect
 
 try:
     import paho.mqtt.client as mqtt
@@ -39,11 +45,14 @@ NEVER = float("inf")
 MQTT_SILENCE_SECONDS = 75.0   # Frigate publishes stats every 60 s; silence => its link is down
 REST_LIMIT = 50
 REST_FRESH_SECONDS = 10.0   # REST fallback counts as healthy this long after a good poll
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
 class CameraPresence:
     active_ids: Dict[str, float] = field(default_factory=dict)  # id -> last update time
+    stream_ids: set[str] = field(default_factory=set)
+    websocket_outside: Dict[str, float] = field(default_factory=dict)
     zone_count: int = 0
     zone_count_at: float = 0.0
     last_seen: float = 0.0       # last time a qualifying person was observed
@@ -59,6 +68,7 @@ class PresenceSnapshot:
     seconds_since_last: float         # since the last qualifying sighting (inf if never)
     cameras_now: List[str]
     reason: str = ""
+    detections: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         since = self.seconds_since_last
@@ -102,6 +112,56 @@ class PresenceTracker:
         self.last_live_msg = 0.0
         self._session = requests.Session()
         self.client = None
+        self._websocket_thread: Optional[threading.Thread] = None
+        self._websocket_stop = threading.Event()
+        self.websocket_connected = False
+        self._detections: deque[dict] = deque(maxlen=256)
+
+    def start_websocket(self) -> None:
+        url = urlsplit(self.frigate_url)
+        scheme = "wss" if url.scheme == "https" else "ws"
+        endpoint = url._replace(scheme=scheme, path=url.path.rstrip("/") + "/ws").geturl()
+        self._websocket_stop.clear()
+        self._websocket_thread = threading.Thread(
+            target=self._listen_websocket, args=(endpoint,), name="frigate-websocket", daemon=True,
+        )
+        self._websocket_thread.start()
+
+    def _listen_websocket(self, endpoint: str) -> None:
+        while not self._websocket_stop.is_set():
+            try:
+                with connect(endpoint, open_timeout=self.timeout, close_timeout=1) as socket:
+                    with self.lock:
+                        self.websocket_connected = True
+                    LOGGER.info("Connected to Frigate's person event stream")
+                    while not self._websocket_stop.is_set():
+                        try:
+                            message = socket.recv(timeout=0.5)
+                        except TimeoutError:
+                            continue
+                        try:
+                            self.handle_websocket_message(message)
+                        except (ValueError, TypeError, AttributeError):
+                            continue
+            except (OSError, WebSocketException):
+                if not self._websocket_stop.is_set():
+                    LOGGER.info("Frigate event stream unavailable; using REST until it reconnects")
+            finally:
+                with self.lock:
+                    self.websocket_connected = False
+                    for cam in self.cameras.values():
+                        cam.websocket_outside.clear()
+            self._websocket_stop.wait(1.0)
+
+    def handle_websocket_message(self, message: str | bytes) -> None:
+        envelope = json.loads(message)
+        if envelope.get("topic") != "events":
+            return
+        payload = envelope.get("payload")
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if isinstance(payload, dict):
+            self.handle_event(payload, source="websocket")
 
     # ------------------------------------------------------------------ mqtt
 
@@ -126,6 +186,9 @@ class PresenceTracker:
         self.client = client
 
     def stop(self) -> None:
+        self._websocket_stop.set()
+        if self._websocket_thread is not None:
+            self._websocket_thread.join(timeout=self.timeout + 2)
         if self.client is not None:
             self.client.loop_stop()
             try:
@@ -175,12 +238,13 @@ class PresenceTracker:
                     # Frigate restarts drop every tracked object without "end" events.
                     for cam in self.cameras.values():
                         cam.active_ids.clear()
+                        cam.stream_ids.clear()
                         cam.zone_count = 0
             self.wake.set()
             return
 
         if topic == f"{self.prefix}/events":
-            self.handle_event(json.loads(payload))
+            self.handle_event(json.loads(payload), source="mqtt")
             return
 
         parts = topic.split("/")
@@ -210,23 +274,42 @@ class PresenceTracker:
             return False
         return self.camera_zones[camera] in (obj.get("current_zones") or [])
 
-    def handle_event(self, event: dict) -> None:
+    def handle_event(self, event: dict, source: str = "event") -> None:
         after = event.get("after") or {}
         camera = after.get("camera")
         if camera not in self.cameras or after.get("label") != "person":
             return
         obj_id = str(after.get("id", ""))
+        if not obj_id:
+            return
         kind = event.get("type")
+        in_zone = kind != "end" and self._qualifies(after)
         now = self.clock()
+        new_detection = False
         with self.lock:
             self.events_seen += 1
             cam = self.cameras[camera]
             before = cam.occupied()
+            if source == "websocket":
+                if in_zone:
+                    cam.websocket_outside.pop(obj_id, None)
+                else:
+                    cam.websocket_outside[obj_id] = now
             if kind == "end":
                 if obj_id in cam.active_ids:
                     cam.last_seen = now
                 cam.active_ids.pop(obj_id, None)
-            elif self._qualifies(after):
+                cam.stream_ids.discard(obj_id)
+            elif in_zone:
+                if obj_id not in cam.stream_ids:
+                    cam.stream_ids.add(obj_id)
+                    new_detection = True
+                    frame_time = after.get("frame_time")
+                    self._detections.append({
+                        "camera": camera, "zone": self.camera_zones[camera], "source": source,
+                        "received_at": now,
+                        "frame_at": frame_time if isinstance(frame_time, (int, float)) else None,
+                    })
                 cam.active_ids[obj_id] = now
                 cam.last_seen = now
             else:
@@ -234,9 +317,10 @@ class PresenceTracker:
                 if obj_id in cam.active_ids:
                     cam.last_seen = now
                 cam.active_ids.pop(obj_id, None)
+                cam.stream_ids.discard(obj_id)
             changed = cam.occupied() != before
-        if changed:
-            self.wake.set()     # only occupancy changes need an immediate decision
+        if changed or new_detection:
+            self.wake.set()
 
     # ------------------------------------------------------------------ rest
 
@@ -283,12 +367,13 @@ class PresenceTracker:
             events = None
         if not isinstance(events, list):
             return                       # rest_ok_at goes stale => unknown if MQTT is also down
+        observed_at = self.clock()
         changed = False
         for camera, zone in self.camera_zones.items():
             mine = [e for e in events if e.get("camera") == camera]
-            changed |= self.apply_rest_events(camera, zone, mine, now, add=fallback)
+            changed |= self.apply_rest_events(camera, zone, mine, observed_at, add=fallback)
         with self.lock:
-            self.rest_ok_at = now
+            self.rest_ok_at = observed_at
         if changed:
             self.wake.set()
 
@@ -314,17 +399,32 @@ class PresenceTracker:
         with self.lock:
             cam = self.cameras[camera]
             before = cam.occupied()
+            cam.websocket_outside = {
+                oid: updated for oid, updated in cam.websocket_outside.items()
+                if oid in open_ids or now - updated <= 10
+            }
             for obj_id in list(cam.active_ids):
                 if obj_id not in open_ids and now - cam.active_ids[obj_id] > 10:
                     cam.active_ids.pop(obj_id, None)
+                    cam.stream_ids.discard(obj_id)
                     cam.last_seen = max(cam.last_seen, now)
             if add:
                 cam.zone_count = 0        # MQTT counts are not trustworthy in fallback
                 for e in events:
                     if not self._rest_qualifies(e, zone):
                         continue
+                    obj_id = str(e.get("id"))
+                    # REST lists zones visited at any point in the track. A live
+                    # exit or end takes precedence over that historical membership.
+                    if obj_id in cam.websocket_outside:
+                        continue
                     if not e.get("end_time"):
-                        cam.active_ids[str(e.get("id"))] = now
+                        if obj_id not in cam.active_ids:
+                            self._detections.append({
+                                "camera": camera, "zone": zone, "source": "REST",
+                                "received_at": now, "frame_at": None,
+                            })
+                        cam.active_ids[obj_id] = now
                         cam.last_seen = now
                     else:
                         cam.last_seen = max(cam.last_seen, min(float(e["end_time"]), now))
@@ -332,13 +432,18 @@ class PresenceTracker:
 
     # ----------------------------------------------------------------- query
 
-    def snapshot(self) -> PresenceSnapshot:
+    def snapshot(self, *, consume_detections: bool = False) -> PresenceSnapshot:
         now = self.clock()
         with self.lock:
             for cam in self.cameras.values():
+                cam.websocket_outside = {
+                    oid: updated for oid, updated in cam.websocket_outside.items()
+                    if now - updated <= STALE_OBJECT_SECONDS
+                }
                 for obj_id, updated in list(cam.active_ids.items()):
                     if now - updated > STALE_OBJECT_SECONDS:
                         cam.active_ids.pop(obj_id, None)
+                        cam.stream_ids.discard(obj_id)
                 if cam.zone_count and now - cam.zone_count_at > STALE_OBJECT_SECONDS:
                     cam.zone_count = 0
             now_cams = [c for c, cam in self.cameras.items() if cam.occupied()]
@@ -354,13 +459,18 @@ class PresenceTracker:
             if mqtt_ok:
                 known, reason = True, "mqtt"
             elif rest_ok:
-                known, reason = True, "rest-fallback"
+                known = True
+                reason = "frigate-websocket + REST" if self.websocket_connected else "rest-fallback"
             else:
                 known, reason = False, "detector unreachable (MQTT and REST)"
+            detections = list(self._detections) if consume_detections else []
+            if consume_detections:
+                self._detections.clear()
             return PresenceSnapshot(
                 known=known,
                 occupied_now=bool(now_cams),
                 seconds_since_last=since,
                 cameras_now=now_cams,
                 reason=reason,
+                detections=detections,
             )

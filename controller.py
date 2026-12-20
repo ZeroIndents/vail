@@ -11,7 +11,9 @@ Rules, in priority order:
 1. NIGHT: schedule window or sun below the horizon (only when HA data is fresh) -> ON.
 2. MANUAL: the relay was switched by hand in HA/app -> KEEP (no command) for
    ``manual_override_seconds``.
-3. DARK: any camera's ambient <= dark threshold for ``dark_dwell`` -> ON, people or not.
+3. Optional daytime_dark_occupancy requires live detection, complete readings and
+   sustained outdoor daylight for vacant OFF. A recent person keeps dim/dark stairs lit.
+   Otherwise DARK: any camera's ambient <= dark threshold for ``dark_dwell`` -> ON, people or not.
    It stays latched until that camera is above ``dark_exit`` for ``dark_dwell``
    (hysteresis). A camera missing for over ``MISSING_GRACE`` releases its latch.
 4. Unless every configured camera is BRIGHT (an offline camera is never bright):
@@ -66,6 +68,10 @@ class Inputs:
     sun_elevation: Optional[float] = None   # None => HA sun data unavailable
     manual_change_at: Optional[float] = None  # when a manual relay change was detected
 
+    detection_live: bool = False
+    sky_luma: Optional[float] = None
+    ground_luma: Optional[float] = None
+
 
 @dataclass
 class Decision:
@@ -99,6 +105,7 @@ class Controller:
         manual_override: float = 600.0,
         entrance_rule: str = "night_only",
         localtime=time.localtime,
+        daytime_dark_occupancy: bool = False,
     ):
         self.evening_on_min = evening_on_min
         self.morning_off_min = morning_off_min
@@ -109,6 +116,9 @@ class Controller:
         self.manual_override = manual_override
         self.entrance_rule = entrance_rule
         self.localtime = localtime
+        self.daytime_dark_occupancy = daytime_dark_occupancy
+        self._daylight_since = None
+        self._last_check = None
 
         self._below_dark_since: Dict[str, Optional[float]] = {}
         self._above_exit_since: Dict[str, Optional[float]] = {}
@@ -215,12 +225,35 @@ class Controller:
                 entrance = ON if night else OFF
             return Decision(desired, mode, reason, entrance, night, levels)
 
+        healthy = bool(valid) and len(valid) == len(levels) and inp.presence_known and inp.detection_live
+        daylight = (healthy and not night and (inp.sun_elevation or 0) >= 15
+                    and (inp.sky_luma or 0) >= 0.15 and (inp.ground_luma or 0) >= 0.10)
+        if not daylight:
+            self._daylight_since = None
+        elif (self._daylight_since is None or self._last_check is None
+              or not 0 <= now - self._last_check <= 15):
+            self._daylight_since = now
+        self._last_check = now
+
         if night:
             return result(ON, "NIGHT", "Night: unconditional lighting until sunrise")
 
         if inp.manual_change_at is not None and now - inp.manual_change_at < self.manual_override:
             left = self.manual_override - (now - inp.manual_change_at)
             return result(KEEP, "MANUAL", f"Manual switch respected for another {left:.0f}s")
+
+        if self.daytime_dark_occupancy:
+            if not healthy:
+                return result(ON, "DETECTOR_BLIND", "Incomplete camera or live detection coverage")
+            if not daylight:
+                return result(ON, "DARK", "Outdoor daylight insufficient or unavailable")
+            if person_hold and (relay_on or not all_bright):
+                return result(ON, "OCCUPANCY", "Person on stairs or within occupancy hold")
+            if relay_on and (now - self._daylight_since < self.bright_dwell
+                             or now - self._on_since < self.min_on):
+                return result(ON, "HOLD_ON", "Confirming outdoor daylight and camera coverage")
+            if not all_bright:
+                return result(OFF, "VACANT", "Daylight confirmed and no recent person")
 
         if dark_cams:
             return result(ON, "DARK", f"Dark on {', '.join(dark_cams)}: lights on regardless of people")

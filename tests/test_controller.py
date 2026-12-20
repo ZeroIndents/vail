@@ -359,3 +359,39 @@ def test_entrance_follow_staircase():
 def test_decision_as_dict():
     d = ctl().decide(inp(T0, 0.9)).as_dict()
     assert d["levels"] == {"A": "BRIGHT"} and d["desired"] == OFF
+
+
+def daylight_input(t, **changes):
+    day = inp(T0 + t, {"g": cam(.005), "s": cam(.04), "t": cam(.32)},
+              relay=ON, sun=42)
+    day.detection_live = True
+    day.sky_luma, day.ground_luma = .25, .27
+    for name, value in changes.items():
+        setattr(day, name, value)
+    return day
+
+
+def test_guarded_daylight_off_and_immediate_arrival():
+    c = ctl(daytime_dark_occupancy=True)
+    for t in range(180):
+        assert c.decide(daylight_input(t)).desired == ON
+    assert c.decide(daylight_input(180)).desired == OFF
+    assert c.decide(daylight_input(181, relay_state=OFF, occupied_now=True)).desired == ON
+    assert c.decide(daylight_input(182, seconds_since_person=119)).desired == ON
+    assert c.decide(daylight_input(183, manual_change_at=T0+182)).desired == KEEP
+    assert ctl(hour=20, daytime_dark_occupancy=True).decide(daylight_input(0)).mode == "NIGHT"
+
+
+@pytest.mark.parametrize("failure", [
+    dict(presence_known=False), dict(detection_live=False), dict(cameras={}),
+    dict(cameras={"g": cam(.005), "s": cam(None)}), dict(sun_elevation=None),
+    dict(sun_elevation=10), dict(ground_luma=.02), dict(sky_luma=None),
+])
+def test_guarded_daylight_reset(failure):
+    c = ctl(daytime_dark_occupancy=True)
+    for t in range(0, 181, 10):
+        d = c.decide(daylight_input(t))
+    assert d.desired == OFF
+    assert c.decide(daylight_input(181, relay_state=OFF, **failure)).desired == ON
+    assert c.decide(daylight_input(182)).desired == ON
+    assert c.decide(daylight_input(370)).desired == ON  # unobserved gap
