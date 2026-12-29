@@ -1,35 +1,11 @@
-"""Staircase light policy: a deterministic state machine with no I/O.
+"""Per-circuit decisions. The event policy requires low ambient and demand at any hour.
 
-``Controller.decide(inputs)`` is called every loop with the current time, per-camera
-ambient estimates, presence and relay state. It returns what the staircase (and
-entrance) switch *should* be, with a mode and a human-readable reason. Timers
-(dwell, hold, min-on) live in the controller, so behaviour is fully testable with a
-fake clock.
-
-Rules, in priority order:
-
-1. NIGHT: schedule window or sun below the horizon (only when HA data is fresh) -> ON.
-2. MANUAL: the relay was switched by hand in HA/app -> KEEP (no command) for
-   ``manual_override_seconds``.
-3. Optional daytime_dark_occupancy requires live detection, complete readings and
-   sustained outdoor daylight for vacant OFF. A recent person keeps dim/dark stairs lit.
-   Otherwise DARK: any camera's ambient <= dark threshold for ``dark_dwell`` -> ON, people or not.
-   It stays latched until that camera is above ``dark_exit`` for ``dark_dwell``
-   (hysteresis). A camera missing for over ``MISSING_GRACE`` releases its latch.
-4. Unless every configured camera is BRIGHT (an offline camera is never bright):
-   DETECTOR_BLIND: presence unknown (Frigate unreachable) -> ON.
-   OCCUPANCY: a person in a stairs zone now or within ``occupancy_hold`` -> ON at once.
-5. NO_CAMERA: no valid reading at all and none of the above -> KEEP.
-6. Otherwise OFF, but only after ``min_on``, and after either all cameras BRIGHT for
-   ``bright_dwell`` (DAYLIGHT), or no camera DARK for ``bright_dwell`` (VACANT). Until then
-   it stays ON in HOLD_ON. Bright uses hysteresis (``bright_exit``) once counting.
-
-``desired`` is ON, OFF or KEEP; KEEP means the caller must not command the relay.
+The older hold-based policies are available only with event_policy=False.
 """
 
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 ON, OFF = "on", "off"
 KEEP = "keep"          # desired state meaning: do not command, leave the relay as it is
@@ -41,6 +17,36 @@ class CameraLevel:
     ambient: Optional[float]           # None => no valid reading this cycle
     dark_threshold: float
     bright_threshold: float
+
+    very_dark_threshold: Optional[float] = None
+    slightly_bright_threshold: Optional[float] = None
+
+    @classmethod
+    def from_config(cls, ambient, cfg):
+        return cls(ambient, cfg.dark_threshold, cfg.bright_threshold,
+                   cfg.very_dark_threshold, cfg.slightly_bright_threshold)
+
+    @property
+    def level(self) -> str:
+        if self.ambient is None or not 0 <= self.ambient <= 1:
+            return "NONE"
+        if self.ambient >= self.bright_threshold:
+            return "BRIGHT"
+        cutoff = self.slightly_bright_threshold
+        if cutoff is None:
+            cutoff = (self.dark_threshold + self.bright_threshold) / 2
+        if self.ambient >= cutoff:
+            return "SLIGHTLY_BRIGHT"
+        if self.ambient > self.dark_threshold:
+            return "DIM"
+        very_dark = self.very_dark_threshold
+        if very_dark is None:
+            very_dark = self.dark_threshold / 2
+        return "VERY_DARK" if self.ambient <= very_dark else "DARK"
+
+    @property
+    def eligible(self) -> bool:
+        return self.level in ("VERY_DARK", "DARK", "DIM")
 
     @property
     def bright_exit(self) -> float:
@@ -68,6 +74,7 @@ class Inputs:
     sun_elevation: Optional[float] = None   # None => HA sun data unavailable
     manual_change_at: Optional[float] = None  # when a manual relay change was detected
 
+    prediction: Optional[dict] = None
     detection_live: bool = False
     sky_luma: Optional[float] = None
     ground_luma: Optional[float] = None
@@ -80,7 +87,7 @@ class Decision:
     reason: str
     entrance_desired: str
     is_night: bool
-    levels: Dict[str, str] = field(default_factory=dict)   # camera -> DARK/DIM/BRIGHT/NONE
+    levels: Dict[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
@@ -96,9 +103,9 @@ class Decision:
 class Controller:
     def __init__(
         self,
-        evening_on_min: int = 17 * 60 + 30,
-        morning_off_min: int = 6 * 60 + 15,
-        occupancy_hold: float = 120.0,
+        evening_on_min: int = 18 * 60,
+        morning_off_min: int = 6 * 60,
+        occupancy_hold: float = 0.0,
         dark_dwell: float = 20.0,
         bright_dwell: float = 180.0,
         min_on: float = 60.0,
@@ -106,10 +113,16 @@ class Controller:
         entrance_rule: str = "night_only",
         localtime=time.localtime,
         daytime_dark_occupancy: bool = False,
+        darkness_or_person_only: bool = False,
+        absolute_dark_sun_elevation: float = -6.0,
+        absolute_dark_sky_luma: float = 0.03,
+        absolute_dark_ground_luma: float = 0.02,
+        event_policy: bool = True,
     ):
         self.evening_on_min = evening_on_min
         self.morning_off_min = morning_off_min
         self.occupancy_hold = occupancy_hold
+        self.event_policy = event_policy
         self.dark_dwell = dark_dwell
         self.bright_dwell = bright_dwell
         self.min_on = min_on
@@ -117,6 +130,10 @@ class Controller:
         self.entrance_rule = entrance_rule
         self.localtime = localtime
         self.daytime_dark_occupancy = daytime_dark_occupancy
+        self.darkness_or_person_only = darkness_or_person_only
+        self.absolute_dark_sun_elevation = absolute_dark_sun_elevation
+        self.absolute_dark_sky_luma = absolute_dark_sky_luma
+        self.absolute_dark_ground_luma = absolute_dark_ground_luma
         self._daylight_since = None
         self._last_check = None
 
@@ -137,8 +154,7 @@ class Controller:
             by_clock = minute >= self.evening_on_min or minute < self.morning_off_min
         else:
             by_clock = self.morning_off_min > minute >= self.evening_on_min
-        by_sun = sun_elevation is not None and sun_elevation <= 0.0
-        return by_clock or by_sun
+        return by_clock
 
     def _update_dark_latch(self, cam: str, level: CameraLevel, now: float) -> bool:
         amb = level.ambient
@@ -153,12 +169,15 @@ class Controller:
             return self._dark_latched.get(cam, False)
         self._missing_since.pop(cam, None)
         if amb <= level.dark_threshold:
-            self._below_dark_since[cam] = self._below_dark_since.get(cam) or now
+            if self._below_dark_since.get(cam) is None:
+                self._below_dark_since[cam] = now
         elif amb > level.dark_reset:
             self._below_dark_since[cam] = None
         # Between dark_threshold and dark_reset: sensor noise, the entry dwell keeps running.
-        if amb > level.dark_exit:
-            self._above_exit_since[cam] = self._above_exit_since.get(cam) or now
+        recovered = amb > level.dark_exit
+        if recovered:
+            if self._above_exit_since.get(cam) is None:
+                self._above_exit_since[cam] = now
         else:
             self._above_exit_since[cam] = None
 
@@ -187,9 +206,14 @@ class Controller:
     def decide(self, inp: Inputs) -> Decision:
         now = inp.now
         night = self.is_night(now, inp.sun_elevation)
+        if self.event_policy:
+            return self._event(inp, night)
         levels = {cam: self._level(lv) for cam, lv in inp.cameras.items()}
         dark_cams = [cam for cam, lv in inp.cameras.items() if self._update_dark_latch(cam, lv, now)]
         valid = [cam for cam, name in levels.items() if name != "NONE"]
+
+        if night:
+            return Decision(ON, "NIGHT", "Mandatory overnight lighting", ON, True, levels)
 
         # BRIGHT needs every configured camera: an offline camera is never "bright".
         # Once the all-bright dwell is running, bright_exit gives hysteresis.
@@ -218,9 +242,22 @@ class Controller:
 
         person_hold = inp.occupied_now or inp.seconds_since_person <= self.occupancy_hold
 
+        def is_absolute_dark() -> bool:
+            outdoor_ok = inp.sky_luma is not None and inp.ground_luma is not None
+            if outdoor_ok:
+                return (inp.sky_luma <= self.absolute_dark_sky_luma
+                        and inp.ground_luma <= self.absolute_dark_ground_luma)
+            if inp.sun_elevation is not None:
+                return inp.sun_elevation <= self.absolute_dark_sun_elevation
+            return False
+
+        abs_dark = is_absolute_dark()
+
         def result(desired: str, mode: str, reason: str) -> Decision:
             if self.entrance_rule == "follow_staircase":
                 entrance = desired if desired in (ON, OFF) else KEEP
+            elif self.entrance_rule == "dark_or_person":
+                entrance = ON if (abs_dark or person_hold) else OFF
             else:
                 entrance = ON if night else OFF
             return Decision(desired, mode, reason, entrance, night, levels)
@@ -235,8 +272,21 @@ class Controller:
             self._daylight_since = now
         self._last_check = now
 
-        if night:
-            return result(ON, "NIGHT", "Night: unconditional lighting until sunrise")
+        if self.darkness_or_person_only:
+            if inp.manual_change_at is not None and now - inp.manual_change_at < self.manual_override:
+                left = self.manual_override - (now - inp.manual_change_at)
+                return result(KEEP, "MANUAL", f"Manual switch respected for another {left:.0f}s")
+            if abs_dark:
+                return result(ON, "DARK", "Absolute darkness detected")
+            if person_hold:
+                who = "on the stairs now" if inp.occupied_now else (
+                    f"seen {inp.seconds_since_person:.0f}s ago")
+                return result(ON, "OCCUPANCY", f"Person detected ({who})")
+            if relay_on:
+                on_for = now - (self._on_since if self._on_since is not None else now)
+                if on_for < self.min_on:
+                    return result(ON, "HOLD_ON", f"Minimum on-time ({on_for:.0f}/{self.min_on:.0f}s)")
+            return result(OFF, "VACANT", "Not in absolute darkness and no person detected")
 
         if inp.manual_change_at is not None and now - inp.manual_change_at < self.manual_override:
             left = self.manual_override - (now - inp.manual_change_at)
@@ -293,3 +343,27 @@ class Controller:
         if all_bright:
             return result(OFF, "DAYLIGHT", "Daylight adequate on all cameras")
         return result(OFF, "VACANT", "Dim but nobody on the stairs")
+
+    def _event(self, inp: Inputs, night: bool) -> Decision:
+        # Service matches each event to its own view before aggregating a circuit.
+        levels = {cam: lv.level for cam, lv in inp.cameras.items()}
+
+        def result(desired, mode, reason):
+            return Decision(desired, mode, reason, OFF, night, levels)
+
+        if not any(lv.eligible for lv in inp.cameras.values()):
+            if not levels or "NONE" in levels.values():
+                return result(OFF, "NO_CAMERA", "No confirmed low-light view")
+            return result(OFF, "DAYLIGHT", "All views slightly bright or brighter")
+        if inp.occupied_now:
+            return result(ON, "OCCUPANCY", "Person in a low-light area")
+        if inp.prediction:
+            event = inp.prediction
+            age = inp.now - event["at"]
+            if 0 <= age < self.occupancy_hold and age < inp.seconds_since_person:
+                return result(ON, "PREDICTED", f"Moving {event['direction']} from {event['camera']}, "
+                              f"{self.occupancy_hold - age:.0f}s left")
+        if 0 <= inp.seconds_since_person < self.occupancy_hold:
+            return result(ON, "BUFFER",
+                          f"Person buffer, {self.occupancy_hold - inp.seconds_since_person:.0f}s left")
+        return result(OFF, "VACANT", "No active person, prediction or buffer")

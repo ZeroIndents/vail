@@ -4,11 +4,11 @@
 Loop: wake on a Frigate person event or every ``policy.loop_seconds``.
 Each cycle:
 
-1. refresh sun/PV (every ``home_assistant.poll_seconds``) and the outdoor camera;
-2. read the masked stair luma of each camera (at most once per loop period);
-3. poll Frigate's REST events (reconcile, or fallback when MQTT is not delivering);
-4. refresh the relay state from HA and notice manual changes;
-5. estimate lights-off ambient per camera (``ambient_model``);
+1. refresh relay states and notice manual changes;
+2. refresh sun/PV and measure the stair and entrance polygons;
+3. estimate lights-off ambient per view and enable only eligible routes;
+4. reconcile Frigate occupancy and predictions with REST;
+5. match each request to its destination and apply per-view timers;
 6. decide (``controller``) and actuate (``relay``);
 7. log training samples and decisions to ``data/ambient.db``; publish telemetry.
 
@@ -36,7 +36,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import traffic
 import settings as settings_mod
 from ambient_model import AmbientEstimator
-from controller import KEEP, OFF, ON, CameraLevel, Controller, Inputs
+from controller import OFF, ON, CameraLevel, Controller, Inputs
 from light_meter import LightMeter, Reading
 from presence import NEVER, PresenceTracker
 from relay import Relay
@@ -58,10 +58,14 @@ class Service:
         self.dry_run = dry_run
         self.running = True
         self.status_file = Path(cfg.data_dir) / "controller-status.json"
+        self.buffer_deadlines = {} if dry_run else self._saved_buffers()
 
         self.meter = LightMeter(cfg.frigate_url, cfg.frigate_timeout, cfg.snapshot_height)
         self.presence = PresenceTracker(
-            {cam: c.zone for cam, c in cfg.cameras.items()},
+            {c.camera_id: c.zone for c in cfg.cameras.values()},
+            views=cfg.cameras,
+            routes=cfg.routes,
+            entrance=cfg.entrance_camera,
             min_score=cfg.min_person_score,
             topic_prefix=cfg.frigate_prefix,
             frigate_url=cfg.frigate_url,
@@ -69,28 +73,61 @@ class Service:
             reconcile_seconds=cfg.reconcile_seconds,
         )
 
+        self.meters = dict(cfg.cameras)
+        if cfg.entrance_camera and cfg.entrance_entity:
+            self.meters[cfg.entrance_camera.camera_id] = cfg.entrance_camera
         self.estimator = AmbientEstimator(
-            {cam: c.initial_bulb_gain for cam, c in cfg.cameras.items()},
+            {cam: c.initial_bulb_gain for cam, c in self.meters.items()},
             cfg.data_dir, cfg.quantile, cfg.max_mae,
+            model_dir=os.path.join(cfg.data_dir, "ambient-gated"),
+            cutoffs={cam: c.slightly_bright_threshold for cam, c in self.meters.items()},
         )
-        self.controller = Controller(
+        controller_options = dict(
             evening_on_min=cfg.evening_on_min,
             morning_off_min=cfg.morning_off_min,
             occupancy_hold=cfg.occupancy_hold_seconds,
+            event_policy=not (cfg.daytime_dark_occupancy or cfg.darkness_or_person_only),
             daytime_dark_occupancy=cfg.daytime_dark_occupancy,
+            darkness_or_person_only=cfg.darkness_or_person_only,
+            absolute_dark_sun_elevation=cfg.absolute_dark_sun_elevation,
+            absolute_dark_sky_luma=cfg.absolute_dark_sky_luma,
+            absolute_dark_ground_luma=cfg.absolute_dark_ground_luma,
             dark_dwell=cfg.dark_dwell_seconds,
             bright_dwell=cfg.bright_dwell_seconds,
             min_on=cfg.min_on_seconds,
             manual_override=cfg.manual_override_seconds,
             entrance_rule=cfg.entrance_rule,
         )
+        self.controller = Controller(**controller_options)
         self.stairs = Relay(cfg.ha_url, cfg.ha_token, cfg.staircase_entity, cfg.staircase_name,
                             cfg.command_cooldown_seconds, cfg.verify_seconds)
+        self.lower_cameras = list(cfg.staircase_lower_cameras or cfg.cameras.keys())
+        self.upper_cameras = list(cfg.staircase_upper_cameras)
+        self.zone_c = (
+            Relay(cfg.ha_url, cfg.ha_token, cfg.staircase_upper_entity, cfg.staircase_upper_name,
+                  cfg.command_cooldown_seconds, cfg.verify_seconds)
+            if cfg.staircase_upper_entity else None
+        )
+        self.controller_upper = Controller(**controller_options) if self.zone_c else None
+        self.camera_relays = {
+            cam: [relay for relay, cameras in ((self.stairs, self.lower_cameras),
+                                              (self.zone_c, self.upper_cameras))
+                  if relay and cam in cameras]
+            for cam in cfg.cameras
+        }
+        self.entrance_reading = None
+        self.doorway_reading = None
+        self.eligible_since = {}
+        self._estimates = {}
         self.entrance = (
             Relay(cfg.ha_url, cfg.ha_token, cfg.entrance_entity, cfg.entrance_name,
                   cfg.command_cooldown_seconds, cfg.verify_seconds)
             if cfg.entrance_entity else None
         )
+        self.entry_view = cfg.entrance_camera.camera_id if cfg.entrance_camera else None
+        if self.entrance and self.entry_view:
+            self.camera_relays[self.entry_view] = [self.entrance]
+        self.controller_entry = Controller(**controller_options)
         self.solar_source = SolarAnchor(cfg.ha_url, cfg.ha_token, cfg.sun_entity, cfg.solar_entity)
 
         self.telemetry = None     # created in start()
@@ -102,12 +139,28 @@ class Service:
         self._sample_at: Dict[str, float] = {}
         self._last_log = self._last_decision_log = 0.0
         self._last_mode = ""
+        self._last_upper_mode = None
+        self._last_entrance_mode = None
         self._retrain_thread: Optional[threading.Thread] = None
         self._last_retrain_day = -1
         self.traffic_model = None
         self._report_at = 0
         self._report_worker = None
-        self._last_relay_state = "unknown"
+
+    def _saved_buffers(self):
+        """Keep unexpired timers across a service restart without replaying tracks."""
+        try:
+            status = json.loads(self.status_file.read_text())
+            saved = status["timestamp"]
+            now = time.time()
+            hold = self.cfg.occupancy_hold_seconds
+            if status.get("dry_run") or not 0 <= now - saved < hold:
+                return {}
+            return {view: saved + seconds
+                    for view, seconds in status["view_buffer_seconds"].items()
+                    if 0 < seconds <= hold}
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            return {}
 
     # ------------------------------------------------------------- sources
 
@@ -122,6 +175,10 @@ class Service:
             return
         self._outdoor_at = now
         frame = self.meter.fetch(self.cfg.outdoor_camera)
+        entry = self.cfg.entrance_camera
+        if entry and entry.camera_id == self.cfg.outdoor_camera:
+            self.entrance_reading = (self.meter.measure_frame(entry.camera_id, frame, entry.light_polygon)
+                                     if frame is not None else None)
         if frame is None:
             self.outdoor = {"sky_luma": None, "ground_luma": None}
             return
@@ -135,8 +192,37 @@ class Service:
         if now - self._read_at < self.cfg.loop_seconds * 0.9:
             return                       # woken early by presence: reuse fresh readings
         self._read_at = now
+        frames = {}
         for cam, c in self.cfg.cameras.items():
-            self.readings[cam] = self.meter.read(cam, c.stair_polygon)
+            if c.camera_id not in frames:
+                frames[c.camera_id] = self.meter.fetch(c.camera_id)
+            frame = frames[c.camera_id]
+            self.readings[cam] = (self.meter.measure_frame(cam, frame, c.stair_polygon)
+                                  if frame is not None else None)
+            if c.doorway_polygon:
+                self.doorway_reading = (self.meter.measure_frame(cam + ":door", frame, c.doorway_polygon)
+                                        if frame is not None else None)
+        entry = self.cfg.entrance_camera
+        if entry and (entry.camera_id != self.cfg.outdoor_camera or self._outdoor_at != now):
+            self.entrance_reading = self.meter.read(entry.camera_id, entry.light_polygon)
+
+    def _ambient(self, cam, est, lit, sun):
+        """Correct auto-exposure only while lamps affect this view."""
+        cfg = self.cfg.cameras.get(cam)
+        if not lit or not cfg:
+            return
+        if (cfg.doorway_polygon and self.doorway_reading
+                and time.time() - self.doorway_reading.timestamp <= 4 * self.cfg.loop_seconds + 5):
+            door = self.doorway_reading.luma
+            if door < 0.18 and est.measured > 0.18 and (sun is None or sun < 5):
+                # Bulbs illuminate the steps even before dawn.
+                est.ambient, est.source = 0.0, "dark doorway"
+            elif (door >= 0.40 and est.model_median is not None
+                  and (est.model_median < cfg.slightly_bright_threshold)
+                  == (est.ambient < cfg.slightly_bright_threshold)):
+                # Correct backlighting only if the local estimate agrees on eligibility.
+                est.ambient = min(est.measured, max(est.ambient, est.model_median))
+                est.source = "doorway+model"
 
     def _conditions(self) -> Dict[str, Optional[float]]:
         s = self.solar
@@ -150,7 +236,8 @@ class Service:
         }
 
     def _refresh_relays(self, now: float) -> None:
-        pending = self.stairs._pending is not None
+        pending = any(r and r._pending is not None
+                      for r in (self.stairs, self.zone_c, self.entrance))
         interval = (self.cfg.loop_seconds if (self.dry_run or pending)
                     else self.cfg.state_refresh_seconds)
         if now - self._refresh_at < interval:
@@ -158,82 +245,234 @@ class Service:
         previous_refresh, self._refresh_at = self._refresh_at, now
         before = self.stairs.state
         state = self.stairs.refresh()
+        if self.zone_c is not None:
+            before_upper = self.zone_c.state
+            state_upper = self.zone_c.refresh()
+            if before_upper in (ON, OFF) and state_upper in (ON, OFF) and state_upper != before_upper:
+                self.estimator.transition(now, state_upper == ON, learn=self.dry_run,
+                                          cameras=self.upper_cameras)
+                self.estimator.store.mark_near_transition(previous_refresh - 1.0, now, self.upper_cameras)
+                log(f"upper relay changed externally: {before_upper} -> {state_upper}")
         if self.entrance is not None:
-            self.entrance.refresh()
+            before_entry = self.entrance.state
+            state_entry = self.entrance.refresh()
+            if (self.entry_view and before_entry in (ON, OFF) and state_entry in (ON, OFF)
+                    and before_entry != state_entry):
+                self.estimator.transition(now, state_entry == ON, learn=self.dry_run,
+                                          cameras=[self.entry_view])
+                self.estimator.store.mark_near_transition(previous_refresh - 1.0, now, [self.entry_view])
         if before in (ON, OFF) and state in (ON, OFF) and state != before:
             # Changed outside this daemon. In dry-run that is the live service acting,
             # polled every loop, so its timing is good enough to learn the bulb gain.
-            self.estimator.transition(now, state == ON, learn=self.dry_run)
+            self.estimator.transition(now, state == ON, learn=self.dry_run,
+                                      cameras=self.lower_cameras)
             # Samples logged since the previous poll may already show the new state.
-            self.estimator.store.mark_near_transition(previous_refresh - 1.0, now)
+            self.estimator.store.mark_near_transition(previous_refresh - 1.0, now, self.lower_cameras)
             log(f"relay changed externally: {before} -> {state}")
 
     # --------------------------------------------------------------- cycle
 
     def cycle(self, *, refresh_sources: bool = True) -> dict:
-        now = time.time()
+        started = now = time.time()
         if refresh_sources:
+            self._refresh_relays(now)
             self._refresh_solar(now)
             self._refresh_outdoor(now)
             self._refresh_light(now)
-            self.presence.poll_rest(fallback_interval=self.cfg.loop_seconds)
-            self._refresh_relays(now)
 
         conditions = self._conditions()
-        relay_on = self.stairs.state == ON
+        # Evaluate the clock after source I/O, including slow camera timeouts.
+        now = time.time()
         levels: Dict[str, CameraLevel] = {}
         estimates = {}
-        for cam, c in self.cfg.cameras.items():
-            reading = self.readings.get(cam)
-            if reading is None or now - reading.timestamp > 4 * self.cfg.loop_seconds + 5:
-                levels[cam] = CameraLevel(None, c.dark_threshold, c.bright_threshold)
+        fresh_until = {}
+        for cam, c in self.meters.items():
+            reading = self.entrance_reading if cam == self.entry_view else self.readings.get(cam)
+            if reading is not None:
+                fresh_until[cam] = reading.timestamp + 4 * self.cfg.loop_seconds + 5
+            if (reading is None or fresh_until[cam] < now or not 0 <= reading.luma <= 1
+                    or any(r.state not in (ON, OFF) or r.last_error for r in self.camera_relays[cam])):
+                levels[cam] = CameraLevel.from_config(None, c)
                 continue
-            est = self.estimator.estimate(cam, reading.timestamp, reading.luma, relay_on, conditions)
+            relay_on = any(r.state == ON for r in self.camera_relays[cam])
+            # An event can wake us again before the camera shows a new relay
+            # state. Never apply a new bulb gain to an old or settling frame.
+            previous = self._estimates.get(cam)
+            settling = any(reading.timestamp < r.last_command_at + 2
+                           for r in self.camera_relays[cam])
+            if previous and (previous[0] == reading.timestamp or
+                             (settling and reading.timestamp - previous[0] <= 4)):
+                est = previous[1]
+            else:
+                est = self.estimator.estimate(cam, reading.timestamp, reading.luma, relay_on, conditions)
+                self._ambient(cam, est, relay_on, conditions["sun_elevation"])
+                self._estimates[cam] = (reading.timestamp, est)
             estimates[cam] = est
-            levels[cam] = CameraLevel(est.ambient, c.dark_threshold, c.bright_threshold)
+            levels[cam] = CameraLevel.from_config(est.ambient, c)
             if refresh_sources:
                 self._log_sample(cam, now, reading, relay_on, conditions)
 
+        def update_targets(at):
+            for view, lv in levels.items():
+                if fresh_until.get(view, 0) < at:
+                    lv.ambient = None
+            self.presence.set_tracking_targets(
+                {view: fresh_until[view] for view, lv in levels.items() if lv.eligible}, at)
+
+        update_targets(time.time())
+        if refresh_sources:
+            self.presence.poll_rest(fallback_interval=self.cfg.loop_seconds)
+            now = time.time()
+            update_targets(now)  # an HTTP timeout can invalidate a frame
+
         snap = self.presence.snapshot(consume_detections=True)
+        now = time.time()
+        hold = self.cfg.occupancy_hold_seconds
+        predictions = {target: event for target, event in snap.predictions.items()
+                       if levels[target].eligible and 0 <= now - event["at"] < hold}
+        for view, lv in levels.items():
+            if lv.eligible:
+                self.eligible_since.setdefault(view, now)
+            else:
+                self.eligible_since.pop(view, None)
+                self.buffer_deadlines.pop(view, None)
+
+        # Match the event and the brightness in the same area before combining
+        # requests for a shared relay. A forecourt arrival can also pre-light
+        # the ground steps, subject to the ground steps' own meter.
+        view_buffers = {}
+
+        def circuit_activity(views):
+            occupied, age, forecast, remaining = False, NEVER, None, 0
+            for view in views:
+                if self.controller.event_policy and view not in self.eligible_since:
+                    continue
+                sources = [view]
+                if (view in self.lower_cameras and self.cfg.cameras[view].doorway_polygon
+                        and self.entry_view):
+                    sources.append(self.entry_view)
+                present = any(source in snap.views_now for source in sources)
+                occupied |= present
+                since = min(snap.seconds_by_view.get(source, NEVER) for source in sources)
+                if not self.controller.event_policy or present or now - since >= self.eligible_since[view]:
+                    age_here = 0 if present else since
+                else:
+                    age_here = NEVER
+                deadline = self.buffer_deadlines.get(view, 0)
+                if deadline > now:
+                    age_here = min(age_here, hold - (deadline - now))
+                age = min(age, age_here)
+                event = predictions.get(view)
+                if event and (not forecast or event["at"] > forecast["at"]):
+                    forecast = event
+                latest = min(age_here, now - event["at"]) if event else age_here
+                view_buffers[view] = round(max(0, hold - latest), 1)
+                remaining = max(remaining, view_buffers[view])
+            return occupied, age, forecast, remaining
+
         solar_ok = bool(self.solar and self.solar.data_available)
         checked = time.time()
         detection_live = (snap.reason in ("frigate-websocket + REST", "mqtt")
-                          and checked - now < 10 and not self.stairs.last_error
+                          and checked - started < 10 and not self.stairs.last_error
                           and self.stairs.state in (ON, OFF)
-                          and all(self.meter.detection_live(cam, checked) for cam in levels))
+                          and all(self.meter.detection_live(cam, checked) for cam in self.presence.cameras))
+
+        lower_levels = {c: levels[c] for c in self.lower_cameras}
+        lower_occupied, lower_since, lower_prediction, lower_buffer = circuit_activity(self.lower_cameras)
+        upper_occupied, upper_since, upper_prediction, upper_buffer = circuit_activity(self.upper_cameras)
+        exterior = self.entrance_reading
+        interior = self.doorway_reading
+
         decision = self.controller.decide(Inputs(
             detection_live=detection_live,
             sky_luma=conditions["sky_luma"],
             ground_luma=conditions["ground_luma"],
             now=now,
-            cameras=levels,
+            cameras=lower_levels,
             presence_known=snap.known,
-            occupied_now=snap.occupied_now,
-            seconds_since_person=snap.seconds_since_last,
+            occupied_now=lower_occupied,
+            prediction=lower_prediction,
+            seconds_since_person=lower_since,
             relay_state=self.stairs.state,
             sun_elevation=self.solar.sun_elevation if solar_ok else None,
             manual_change_at=None if self.dry_run else self.stairs.manual_change_at,
         ))
-        probability, extend = traffic.assess(self.traffic_model, now, snap.seconds_since_last)
-        if (extend and relay_on and decision.desired == OFF and decision.mode == "VACANT"
-                and not snap.occupied_now and snap.known and detection_live):
+        probability, extend = traffic.assess(self.traffic_model, now, lower_since)
+        if (not self.controller.event_policy and extend and self.stairs.state == ON
+                and decision.desired == OFF and decision.mode == "VACANT"
+                and not lower_occupied and snap.known and detection_live):
             decision.desired = ON
             decision.mode = "TRAFFIC_HOLD"
             decision.reason = "Likely return within 30 seconds of vacancy timeout"
+
+        upper_decision = None
+        upper_cmd = None
+        if self.zone_c is not None and self.controller_upper is not None:
+            upper_levels = {c: levels[c] for c in self.upper_cameras}
+            upper_decision = self.controller_upper.decide(Inputs(
+                detection_live=detection_live,
+                sky_luma=conditions["sky_luma"],
+                ground_luma=conditions["ground_luma"],
+                now=now,
+                cameras=upper_levels,
+                presence_known=snap.known,
+                occupied_now=upper_occupied,
+                seconds_since_person=upper_since,
+                prediction=upper_prediction,
+                relay_state=self.zone_c.state,
+                sun_elevation=self.solar.sun_elevation if solar_ok else None,
+                manual_change_at=None if self.dry_run else self.zone_c.manual_change_at,
+            ))
+            upper_cmd = self._actuate(
+                self.zone_c, upper_decision.desired, now, learn=True,
+                occupied=upper_occupied and upper_decision.mode == "OCCUPANCY",
+                cameras=self.upper_cameras,
+            )
+
         decided_at = time.time()
 
         command = self._actuate(
             self.stairs, decision.desired, now, learn=True,
-            occupied=snap.occupied_now and decision.mode == "OCCUPANCY",
+            occupied=lower_occupied and decision.mode == "OCCUPANCY",
+            cameras=self.lower_cameras,
         )
         command_finished_at = time.time() if command else None
-        entrance_cmd = None
-        if self.entrance is not None and not self.entrance.manual_active(
-                self.cfg.manual_override_seconds):
-            entrance_cmd = self._actuate(self.entrance, decision.entrance_desired, now, learn=False)
+        entrance_desired = decision.entrance_desired
+        entrance_cmd = entry_decision = None
+        entry_buffer = 0
+        if self.entrance is not None:
+            if (self.controller.event_policy and self.entry_view
+                    and self.cfg.entrance_rule == "ambient_person"):
+                occupied, since, _, entry_buffer = circuit_activity([self.entry_view])
+                entry_decision = self.controller_entry.decide(Inputs(
+                    now=now, cameras={self.entry_view: levels[self.entry_view]},
+                    presence_known=snap.known, occupied_now=occupied,
+                    seconds_since_person=since, relay_state=self.entrance.state))
+                entrance_desired = entry_decision.desired
+            entrance_cmd = self._actuate(self.entrance, entrance_desired, now,
+                                         learn=bool(self.entry_view), cameras=[self.entry_view])
 
         payload = self._payload(now, decision, snap, estimates, command, entrance_cmd)
+        payload["entrance_desired"] = entrance_desired
+        if entry_decision:
+            payload.update(entrance_mode=entry_decision.mode, entrance_reason=entry_decision.reason)
+        if upper_decision is not None and self.zone_c is not None:
+            payload.update({
+                "upper_mode": upper_decision.mode,
+                "upper_reason": upper_decision.reason,
+                "upper_desired": upper_decision.desired,
+                "upper_relay": self.zone_c.state,
+                "upper_command": upper_cmd,
+            })
         payload.update({
+            "levels": {cam: lv.level for cam, lv in levels.items()},
+            "entrance_luma": exterior.luma if exterior else None,
+            "doorway_luma": interior.luma if interior else None,
+            "eligible_views": sorted(self.eligible_since),
+            "predictions": predictions,
+            "person_buffer_seconds": {"lower": lower_buffer, "upper": upper_buffer,
+                                      "entrance": entry_buffer},
+            "view_buffer_seconds": view_buffers,
             "detection_live": detection_live,
             "decided_at": decided_at,
             "return_probability_30s": probability,
@@ -241,6 +480,8 @@ class Service:
             "detections": snap.detections,
             "command_started_at": self.stairs.last_command_at if command and not self.dry_run else None,
             "command_finished_at": command_finished_at,
+            "upper_command_started_at": self.zone_c.last_command_at
+            if upper_cmd and self.zone_c is not None and not self.dry_run else None,
             "entrance_command_started_at": self.entrance.last_command_at
             if entrance_cmd and not self.dry_run else None,
         })
@@ -271,30 +512,32 @@ class Service:
             pass  # A diagnostics write failure must not stop light control.
 
     def _actuate(self, relay: Relay, desired: str, now: float, learn: bool,
-                 occupied: bool = False) -> Optional[str]:
+                 occupied: bool = False, cameras: Optional[list] = None) -> Optional[str]:
         if desired not in (ON, OFF) or desired == relay.state:
             return None
-        # A fresh arrival can reverse a successful OFF immediately. Failed ON
-        # attempts still back off and the controller still respects manual override.
-        reverse_off = occupied and desired == ON and relay.expected == OFF and not relay.last_error
-        if relay.in_cooldown() and not reverse_off:
+        # Successful event edges may reverse immediately. Failed calls still back off.
+        immediate = (occupied or self.controller.event_policy
+                     or self.controller.is_night(now, None))
+        if relay.in_cooldown() and (not immediate or relay.last_error or relay.fault):
             return None
         if self.dry_run:
             return f"would turn {desired}"
         if relay.command(desired):
             if learn:
-                self.estimator.transition(now, desired == ON, learn=True)
+                self.estimator.transition(now, desired == ON, learn=True, cameras=cameras)
             return f"turned {desired}"
         return f"FAILED to turn {desired}: {relay.last_error}"
 
     def _log_sample(self, cam: str, now: float, reading: Reading, relay_on: bool, conditions) -> None:
-        if self.stairs.state not in (ON, OFF) or self.stairs._pending is not None:
+        if not self.camera_relays[cam] or any(
+                r.state not in (ON, OFF) or r._pending is not None or r.last_error
+                for r in self.camera_relays[cam]):
             return                    # relay state not trustworthy: not a clean label
         if now - self._sample_at.get(cam, 0.0) < self.cfg.sample_interval_seconds:
             return
         self._sample_at[cam] = now
         self.estimator.store.add_sample(reading.timestamp, cam, reading.luma, relay_on,
-                                        self.estimator.near_transition(now), conditions)
+                                        self.estimator.near_transition(reading.timestamp, cam), conditions)
 
     def _payload(self, now, decision, snap, estimates, command, entrance_cmd) -> dict:
         from settings import slug
@@ -316,26 +559,31 @@ class Service:
             "seconds_since_person": None if snap.seconds_since_last == NEVER
             else round(snap.seconds_since_last, 1),
             "person_cameras": snap.cameras_now,
+            "person_views": snap.views_now,
             "sun_elevation": self.solar.sun_elevation if self.solar else None,
             "pv_watts": self.solar.pv_watts if self.solar else None,
             "outdoor": self.outdoor,
             "fault": "; ".join(f for f in (self.stairs.fault,
+                                           self.zone_c.fault if self.zone_c else "",
                                            self.entrance.fault if self.entrance else "") if f),
             "camera_errors": dict(self.meter.last_error),
             "dry_run": self.dry_run,
         }
         info = self.estimator.info()
-        for cam in self.cfg.cameras:
+        for cam in self.meters:
             s = slug(cam)
             est = estimates.get(cam)
             payload[f"luma_{s}"] = round(est.measured, 4) if est else None
-            payload[f"ambient_{s}"] = round(est.ambient, 4) if est else None
+            payload[f"ambient_{s}"] = est.ambient if est else None
             payload[f"ambient_source_{s}"] = est.source if est else None
             payload[f"model_mae_{s}"] = info[cam]["model"].get("holdout_mae")
         return payload
 
     def _log(self, now, decision, snap, estimates, command, payload) -> None:
         changed = (decision.mode != self._last_mode
+                   or payload.get("upper_mode") != self._last_upper_mode
+                   or payload.get("entrance_mode") != self._last_entrance_mode
+                   or payload.get("upper_command") is not None
                    or command is not None or payload["entrance_command"] is not None
                    or bool(snap.detections))
         if changed or now - self._last_log >= LOG_EVERY:
@@ -362,6 +610,8 @@ class Service:
                 snap.known, snap.occupied_now,
                 None if snap.seconds_since_last == NEVER else snap.seconds_since_last, payload)
         self._last_mode = decision.mode
+        self._last_upper_mode = payload.get("upper_mode")
+        self._last_entrance_mode = payload.get("entrance_mode")
 
     # -------------------------------------------------------------- retrain
 
@@ -399,11 +649,6 @@ class Service:
             if refresh_sources:
                 next_refresh = started + self.cfg.loop_seconds
             self.presence.wake.clear()      # the cycle sees every change made before this
-            # Act on an arrival before waiting for another round of camera requests.
-            if (refresh_sources and self.stairs.state == OFF and self.readings
-                    and self.presence.snapshot().occupied_now and self._last_mode == "VACANT"):
-                refresh_sources = False
-                next_refresh = started
             try:
                 self.cycle(refresh_sources=refresh_sources)
             except Exception as exc:  # one bad cycle must not kill the daemon
@@ -422,7 +667,8 @@ class Service:
             from telemetry import Telemetry
             self.telemetry = Telemetry(cfg.mqtt_broker, cfg.mqtt_port, cfg.mqtt_username,
                                        cfg.mqtt_password, cfg.discovery_prefix, cfg.state_prefix,
-                                       {cam: c.name for cam, c in cfg.cameras.items()})
+                                       {cam: getattr(c, "name", cfg.entrance_name)
+                                        for cam, c in self.meters.items()})
 
     def shutdown(self) -> None:
         self.running = False

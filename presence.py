@@ -15,7 +15,7 @@ Sources, in order of trust:
 
 Health: presence is *known* while MQTT is healthy or a REST poll succeeded within
 ``REST_FRESH_SECONDS``. Otherwise ``snapshot().known`` is false, and the controller
-must treat that as "maybe occupied", never as "empty".
+can distinguish a missing detector from an empty area.
 
 Callbacks run on the paho network thread. All state is guarded by one lock, and
 ``wake`` (a ``threading.Event``) is set whenever presence changes, so the main loop
@@ -32,6 +32,8 @@ from typing import Callable, Dict, List, Optional
 from urllib.parse import urlsplit
 
 import requests
+
+from stair_path import Tracks
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
@@ -51,6 +53,7 @@ LOGGER = logging.getLogger(__name__)
 @dataclass
 class CameraPresence:
     active_ids: Dict[str, float] = field(default_factory=dict)  # id -> last update time
+    views: Dict[str, str] = field(default_factory=dict)
     stream_ids: set[str] = field(default_factory=set)
     websocket_outside: Dict[str, float] = field(default_factory=dict)
     zone_count: int = 0
@@ -69,6 +72,9 @@ class PresenceSnapshot:
     cameras_now: List[str]
     reason: str = ""
     detections: list[dict] = field(default_factory=list)
+    views_now: list[str] = field(default_factory=list)
+    seconds_by_view: Dict[str, float] = field(default_factory=dict)
+    predictions: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         since = self.seconds_since_last
@@ -91,9 +97,24 @@ class PresenceTracker:
         timeout: float = 2.0,
         reconcile_seconds: float = 15.0,
         clock: Callable[[], float] = time.time,
+        entrance=None,
+        views=None,
+        routes=(),
     ):
         self.camera_zones = dict(camera_zones)          # camera -> zone name
-        self.zone_to_camera = {z: c for c, z in camera_zones.items()}
+        self.entrance = entrance
+        sizes = {c.camera_id: c.detect_size for c in (views or {}).values() if c.detect_size}
+        self.tracks = Tracks(routes, sizes)
+        # No tracks until the meter authorises a route destination.
+        self.target_windows = {}
+        self.last_view = {}
+        self.predictions = {}
+        self.default_view = {c.camera_id: name for name, c in (views or {}).items()
+                             if c.person_box is None}
+        self.regions = {name: c for name, c in (views or {}).items() if c.person_box}
+        if entrance:
+            self.camera_zones.setdefault(entrance.camera_id, "")
+        self.zone_to_camera = {z: c for c, z in camera_zones.items() if z}
         self.min_score = float(min_score)
         self.prefix = topic_prefix.rstrip("/")
         self.frigate_url = frigate_url.rstrip("/")
@@ -103,7 +124,7 @@ class PresenceTracker:
 
         self.lock = threading.Lock()
         self.wake = threading.Event()
-        self.cameras: Dict[str, CameraPresence] = {c: CameraPresence() for c in camera_zones}
+        self.cameras: Dict[str, CameraPresence] = {c: CameraPresence() for c in self.camera_zones}
         self.mqtt_connected = False
         self.frigate_online: Optional[bool] = None    # None until the retained message arrives
         self.events_seen = 0
@@ -205,7 +226,7 @@ class PresenceTracker:
         client.subscribe(f"{self.prefix}/available")
         client.subscribe(f"{self.prefix}/events")
         client.subscribe(f"{self.prefix}/stats")
-        for zone in self.camera_zones.values():
+        for zone in self.zone_to_camera:
             client.subscribe(f"{self.prefix}/{zone}/person")
         # Anything that happened while disconnected is unknown: re-sync from REST.
         with self.lock:
@@ -236,8 +257,10 @@ class PresenceTracker:
                 self.frigate_online = payload.decode(errors="ignore").strip() == "online"
                 if not self.frigate_online:
                     # Frigate restarts drop every tracked object without "end" events.
+                    self.tracks.points.clear()
                     for cam in self.cameras.values():
                         cam.active_ids.clear()
+                        cam.views.clear()
                         cam.stream_ids.clear()
                         cam.zone_count = 0
             self.wake.set()
@@ -272,7 +295,71 @@ class PresenceTracker:
         score = obj.get("top_score") or obj.get("score") or 0.0
         if float(score) < self.min_score:
             return False
-        return self.camera_zones[camera] in (obj.get("current_zones") or [])
+        if self.camera_zones[camera] and self.camera_zones[camera] in (obj.get("current_zones") or []):
+            return True
+        # Live Frigate boxes are absolute xyxy. Restrict early arrivals to
+        # the doorway, so people elsewhere in the view do not turn lights on.
+        box = obj.get("box")
+        if not self.entrance or camera != self.entrance.camera_id or not box or len(box) != 4:
+            return False
+        width, height = self.entrance.detect_size
+        return self._in_doorway((box[0] + box[2]) / (2 * width), box[3] / height)
+
+    def _in_doorway(self, x, y):
+        left, top, right, bottom = self.entrance.person_box
+        return left <= x <= right and top <= y <= bottom
+
+    def _view(self, camera, box=None, data=None):
+        for name, region in self.regions.items():
+            if region.camera_id != camera:
+                continue
+            if box and len(box) == 4:
+                width, height = region.detect_size
+                x, y = (box[0] + box[2]) / (2 * width), box[3] / height
+            elif data and data.get("path_data"):
+                x, y = data["path_data"][-1][0]
+            elif data and data.get("box"):
+                left, top, width, height = data["box"]
+                x, y = left + width / 2, top + height
+            else:
+                continue
+            left, top, right, bottom = region.person_box
+            if left <= x <= right and top <= y <= bottom:
+                return name
+        return self.default_view.get(camera, camera)
+
+    def set_tracking_targets(self, deadlines, now):
+        """Publish fresh low-light destinations atomically to REST and live events."""
+        with self.lock:
+            previous = self.target_windows
+            self.target_windows = {}
+            for target, until in deadlines.items():
+                if until < now:
+                    continue
+                start, old_until = previous.get(target, (now, now))
+                self.target_windows[target] = (start if old_until >= now else now, until)
+            for target in list(self.predictions):
+                if (target not in self.target_windows
+                        or self.predictions[target]["at"] < self.target_windows[target][0]):
+                    del self.predictions[target]
+            active = {r.camera for r in self.tracks.routes if r.target in self.target_windows}
+            for key in list(self.tracks.points):
+                if key[0] not in active:
+                    del self.tracks.points[key]
+
+    def _predict(self, camera, oid, obj, now, *, rest=False):
+        routes = [r for r in self.tracks.routes if r.camera == camera
+                  and r.target in self.target_windows and now <= self.target_windows[r.target][1]]
+        if not routes:
+            return False
+        route = self.tracks.observe(camera, oid, obj, now, routes=routes,
+                                    windows=self.target_windows, rest=rest)
+        if route is None:
+            return False
+        self.predictions[route.target] = {
+            "camera": camera, "direction": route.direction, "at": now,
+        }
+        return True
 
     def handle_event(self, event: dict, source: str = "event") -> None:
         after = event.get("after") or {}
@@ -295,13 +382,23 @@ class PresenceTracker:
                     cam.websocket_outside.pop(obj_id, None)
                 else:
                     cam.websocket_outside[obj_id] = now
-            if kind == "end":
+            # A person may leave one circuit while the same camera still
+            # sees somebody on the other. Wake on that view change too.
+            departed = None
+            if not in_zone:
+                departed = cam.views.pop(obj_id, None)
                 if obj_id in cam.active_ids:
                     cam.last_seen = now
+                self.tracks.forget(camera, obj_id)
                 cam.active_ids.pop(obj_id, None)
                 cam.stream_ids.discard(obj_id)
-            elif in_zone:
-                if obj_id not in cam.stream_ids:
+            else:
+                view = self._view(camera, box=after.get("box"))
+                self.last_view[view] = now
+                new_detection = self._predict(camera, obj_id, after, now)
+                if obj_id not in cam.stream_ids or view != cam.views.get(obj_id):
+                    departed = cam.views.get(obj_id)
+                    cam.views[obj_id] = view
                     cam.stream_ids.add(obj_id)
                     new_detection = True
                     frame_time = after.get("frame_time")
@@ -312,13 +409,11 @@ class PresenceTracker:
                     })
                 cam.active_ids[obj_id] = now
                 cam.last_seen = now
-            else:
-                # Left the zone, or demoted to false positive: it no longer counts.
-                if obj_id in cam.active_ids:
-                    cam.last_seen = now
-                cam.active_ids.pop(obj_id, None)
-                cam.stream_ids.discard(obj_id)
-            changed = cam.occupied() != before
+            if departed:
+                self.last_view[departed] = now
+            changed = cam.occupied() != before or (
+                departed is not None and departed not in cam.views.values()
+            )
         if changed or new_detection:
             self.wake.set()
 
@@ -380,9 +475,22 @@ class PresenceTracker:
     def _rest_qualifies(self, e: dict, zone: str) -> bool:
         if e.get("false_positive"):
             return False
-        if zone not in (e.get("zones") or []):
-            return False
         data = e.get("data") or {}
+        if not zone or zone not in (e.get("zones") or []):
+            # REST's best frame is normalised xywh, not a live position.
+            # Use it only when there is no live stream to report the exit.
+            if self.websocket_connected or not self.entrance or e.get("camera") != self.entrance.camera_id:
+                return False
+            path = data.get("path_data")
+            box = data.get("box")
+            if path:
+                x, y = path[-1][0]
+            elif box and len(box) == 4:
+                x, y = box[0] + box[2] / 2, box[1] + box[3]
+            else:
+                return False
+            if not self._in_doorway(x, y):
+                return False
         score = data.get("top_score") or e.get("top_score") or data.get("score") or 0.0
         return float(score) >= self.min_score
 
@@ -395,16 +503,19 @@ class PresenceTracker:
         over-counts someone who entered the zone and is still tracked elsewhere, which
         errs towards light ON.
         """
+        ended_ids = {str(e.get("id")) for e in events if e.get("end_time")}
         open_ids = {str(e.get("id")) for e in events if not e.get("end_time")}
         with self.lock:
             cam = self.cameras[camera]
             before = cam.occupied()
+            previous_views = set(cam.views.values())
+            predicted = False
             cam.websocket_outside = {
                 oid: updated for oid, updated in cam.websocket_outside.items()
                 if oid in open_ids or now - updated <= 10
             }
             for obj_id in list(cam.active_ids):
-                if obj_id not in open_ids and now - cam.active_ids[obj_id] > 10:
+                if obj_id in ended_ids or (obj_id not in open_ids and now - cam.active_ids[obj_id] > 10):
                     cam.active_ids.pop(obj_id, None)
                     cam.stream_ids.discard(obj_id)
                     cam.last_seen = max(cam.last_seen, now)
@@ -412,6 +523,8 @@ class PresenceTracker:
                 cam.zone_count = 0        # MQTT counts are not trustworthy in fallback
                 for e in events:
                     if not self._rest_qualifies(e, zone):
+                        if not zone and not self.websocket_connected:
+                            cam.active_ids.pop(str(e.get("id")), None)
                         continue
                     obj_id = str(e.get("id"))
                     # REST lists zones visited at any point in the track. A live
@@ -424,29 +537,50 @@ class PresenceTracker:
                                 "camera": camera, "zone": zone, "source": "REST",
                                 "received_at": now, "frame_at": None,
                             })
+                        if obj_id not in cam.stream_ids or not self.websocket_connected:
+                            view = self._view(camera, data=e.get("data"))
+                            cam.views[obj_id] = view
+                        predicted |= self._predict(camera, obj_id, e.get("data") or {}, now, rest=True)
                         cam.active_ids[obj_id] = now
                         cam.last_seen = now
                     else:
                         cam.last_seen = max(cam.last_seen, min(float(e["end_time"]), now))
-            return cam.occupied() != before
+            for oid in cam.views.keys() - cam.active_ids.keys():
+                self.tracks.forget(camera, oid)
+                del cam.views[oid]
+            current_views = set(cam.views.values())
+            for view in previous_views | current_views:
+                self.last_view[view] = now
+            return predicted or cam.occupied() != before or current_views != previous_views
 
     # ----------------------------------------------------------------- query
 
     def snapshot(self, *, consume_detections: bool = False) -> PresenceSnapshot:
         now = self.clock()
         with self.lock:
-            for cam in self.cameras.values():
+            for camera, cam in self.cameras.items():
                 cam.websocket_outside = {
                     oid: updated for oid, updated in cam.websocket_outside.items()
                     if now - updated <= STALE_OBJECT_SECONDS
                 }
                 for obj_id, updated in list(cam.active_ids.items()):
                     if now - updated > STALE_OBJECT_SECONDS:
+                        self.tracks.forget(camera, obj_id)
                         cam.active_ids.pop(obj_id, None)
                         cam.stream_ids.discard(obj_id)
                 if cam.zone_count and now - cam.zone_count_at > STALE_OBJECT_SECONDS:
                     cam.zone_count = 0
+                cam.views = {k: v for k, v in cam.views.items() if k in cam.active_ids}
             now_cams = [c for c, cam in self.cameras.items() if cam.occupied()]
+            views = set()
+            for camera in now_cams:
+                cam = self.cameras[camera]
+                if cam.views:
+                    views.update(cam.views.values())
+                else:
+                    views.add(self.default_view.get(camera, camera))
+            for view in views:
+                self.last_view[view] = now
             last = max((cam.last_seen for cam in self.cameras.values()), default=0.0)
             if now_cams:
                 since = 0.0
@@ -471,6 +605,9 @@ class PresenceTracker:
                 occupied_now=bool(now_cams),
                 seconds_since_last=since,
                 cameras_now=now_cams,
+                views_now=sorted(views),
                 reason=reason,
                 detections=detections,
+                seconds_by_view={view: max(0.0, now - ts) for view, ts in self.last_view.items()},
+                predictions=dict(self.predictions),
             )

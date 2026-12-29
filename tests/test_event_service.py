@@ -1,0 +1,344 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import main
+import settings
+from light_meter import Reading
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch):
+    monkeypatch.setenv("HA_TOKEN", "test")
+    cfg = settings.load(Path(__file__).parents[1] / "config.yaml")
+    cfg.data_dir = str(tmp_path)
+    s = main.Service(cfg)
+    s.test_now = main.time.time()
+    s.presence.clock = lambda: s.test_now
+    monkeypatch.setattr(main.time, "time", s.presence.clock)
+    s._report_at = float("inf")
+    monkeypatch.setattr(s, "_maybe_retrain", lambda now: None)
+    for relay in (s.stairs, s.zone_c, s.entrance):
+        relay.state = relay.expected = "off"
+        monkeypatch.setattr(relay.session, "post", lambda *a, **kw: SimpleNamespace(status_code=200))
+    for c in (s.controller, s.controller_upper):
+        c.localtime = lambda t: SimpleNamespace(tm_hour=10, tm_min=0)
+    s.presence.rest_ok_at = main.time.time()
+    s.readings = {k: reading(c.dark_threshold) for k, c in cfg.cameras.items()}
+    s.doorway_reading = s.entrance_reading = reading(.65)
+    cycle(s)  # publish the first fresh light readings before motion arrives
+    advance(s, 3)
+    yield s
+    s.shutdown()
+
+
+def reading(luma):
+    return Reading("test", luma, luma, luma, luma, main.time.time())
+
+
+def person(s, kind, x=250):
+    s.presence.handle_event(dict(type=kind, after=dict(camera="DemoEntry", label="person",
+        id="arrival", false_positive=False, top_score=.9, box=[x-30,100,x+30,355])),
+        source="websocket")
+
+
+def cycle(s):
+    data = s.cycle(refresh_sources=False)
+    return data["relay"], data["upper_relay"], data["entrance_relay"]
+
+
+def advance(service, seconds):
+    # Keep fresh camera readings and detector health as the test clock advances.
+    now = service.presence.clock() + seconds
+    service.test_now = now
+    service.presence.rest_ok_at = now
+    for item in service.readings.values():
+        item.timestamp = now
+    service.entrance_reading.timestamp = service.doorway_reading.timestamp = now
+
+
+def test_road_ignored_forecourt_immediate_and_buffered(service):
+    person(service, "new", 600)
+    assert cycle(service) == ("off", "off", "off")
+    person(service, "update")
+    assert cycle(service) == ("on", "off", "off")
+    person(service, "end")
+    advance(service, 119)
+    assert cycle(service) == ("on", "off", "off")
+    advance(service, 1)
+    assert cycle(service) == ("off", "off", "off")
+
+
+@pytest.mark.parametrize("ground,exterior,expected", [
+    (.0041, .11, ("off", "off", "off")),
+    (.0041, .10, ("off", "off", "on")),
+    (.0037, .11, ("on", "off", "off")),
+    (.0037, .10, ("on", "off", "on")),
+])
+def test_arrival_meters_entrance_and_steps_independently(service, ground, exterior, expected):
+    service.readings["DemoA"] = reading(ground)
+    service.entrance_reading = reading(exterior)
+    person(service, "new")
+    assert cycle(service) == expected
+    person(service, "end")
+    advance(service, 119)
+    assert cycle(service) == expected
+    advance(service, 1)
+    assert cycle(service) == ("off", "off", "off")
+
+
+def test_night_and_missing_cameras_never_force_lights(service):
+    service.readings.clear()
+    service.entrance_reading = None
+    for c in (service.controller, service.controller_upper, service.controller_entry):
+        c.localtime = lambda t: SimpleNamespace(tm_hour=18, tm_min=0)
+    person(service, "new")
+    assert cycle(service) == ("off", "off", "off")
+
+
+def test_measurements_follow_each_relay(service):
+    service.zone_c.state = "on"
+    data = service.cycle(refresh_sources=False)
+    assert data["ambient_source_demoa"] == "measured"
+    assert data["ambient_source_demob_lower"] == "measured"
+    assert data["ambient_source_demob_upper"] == data["ambient_source_DemoC"] == "gain"
+
+def test_demob_moves_between_switches(service):
+    def update(x, y):
+        service.presence.handle_event(dict(type="update", after=dict(camera="DemoB",
+            label="person", id="moving", false_positive=False, top_score=.9,
+            current_zones=["zone_b"], box=[x-30, 20, x+30, y])), source="websocket")
+
+    update(300, 250)
+    assert cycle(service) == ("on", "off", "off")
+    service.presence.wake.clear()
+    update(110, 340)
+    assert service.presence.wake.is_set()
+    assert cycle(service) == ("on", "on", "off")
+    advance(service, 121)
+    assert cycle(service) == ("off", "on", "off")
+
+
+def test_darkness_alone_never_lights_vacant_areas(service):
+    service.entrance_reading = reading(0)
+    assert cycle(service) == ("off", "off", "off")
+    advance(service, 180)
+    assert cycle(service) == ("off", "off", "off")
+
+
+def test_one_person_leaving_shared_camera_wakes_independent_release(service):
+    def track(kind, oid, x, y):
+        service.presence.handle_event(dict(type=kind, after=dict(camera="DemoB",
+            label="person", id=oid, false_positive=False, top_score=.9,
+            current_zones=["zone_b"], box=[x-30, 20, x+30, y])), source="websocket")
+
+    track("new", "lower", 300, 250)
+    track("new", "upper", 110, 340)
+    assert cycle(service) == ("on", "on", "off")
+    service.presence.wake.clear()
+    track("end", "lower", 300, 250)
+    assert service.presence.wake.is_set()
+    assert cycle(service) == ("on", "on", "off")
+    advance(service, 121)
+    assert cycle(service) == ("off", "on", "off")
+    track("end", "upper", 110, 340)
+    assert cycle(service) == ("off", "on", "off")
+    advance(service, 121)
+    assert cycle(service) == ("off", "off", "off")
+
+
+def step(s, cam, x, y, oid="track", kind="update"):
+    zone = s.presence.camera_zones[cam]
+    s.presence.handle_event(dict(type=kind, after=dict(camera=cam,
+        label="person", id=oid, false_positive=False, top_score=.9,
+        current_zones=[zone], box=[480*x-30, 10, 480*x+30, 640*y])), source="websocket")
+
+
+@pytest.mark.parametrize("cam,start,approach,target,direction", [
+    ("DemoA", (.21,.70), (.19,.35), "upper", "up"),
+    ("DemoB", (.22,.23), (.54,.55), "lower", "down"),
+    ("DemoB", (.37,.80), (.64,.53), "lower", "down"),
+    ("DemoB", (.55,.36), (.68,.46), "upper", "up"),
+    ("DemoC", (.65,.78), (.52,.49), "lower", "down"),
+])
+def test_predict_before_next_zone(service, cam, start, approach, target, direction):
+    step(service, cam, *start)
+    assert cycle(service) == (("on", "off", "off") if target == "upper"
+                              else ("off", "on", "off"))
+    service.presence.wake.clear()
+    advance(service, 1)
+    step(service, cam, *approach)
+    assert service.presence.wake.is_set()
+    payload = service.cycle(refresh_sources=False)
+    assert payload["upper_mode" if target == "upper" else "mode"] == "PREDICTED"
+    assert payload["predictions"]["DemoB_"+target]["direction"] == direction
+    assert cycle(service) == ("on", "on", "off")
+
+
+def test_office_turn_or_unrelated_tracks_do_not_light_upper(service):
+    step(service, "DemoA", .25, .74)
+    advance(service, 1)
+    step(service, "DemoA", .48, .55)
+    step(service, "DemoA", .23, .28, oid="other")
+    assert cycle(service) == ("on", "off", "off")
+    advance(service, 7)
+    step(service, "DemoA", .24, .27)
+    assert cycle(service) == ("on", "off", "off")
+
+
+def test_rest_path_forecast_expiry_and_no_replay(service):
+    now = service.presence.clock()
+    track = dict(id="t", camera="DemoA", zones=["zone_a"],
+                 data=dict(top_score=.9, path_data=[[[.23,.62],now-1], [[.18,.34],now-.1]]))
+    for offset in [0, 1]:
+        service.presence.apply_rest_events("DemoA", "zone_a", [track], now+offset)
+        assert service.presence.predictions["DemoB_upper"]["at"] == now
+    assert cycle(service) == ("on", "on", "off")
+    for _ in range(11):
+        advance(service, 10)
+        assert cycle(service) == ("on", "on", "off")
+    advance(service, 9)
+    assert cycle(service) == ("on", "on", "off")
+    advance(service, 1)
+    assert cycle(service) == ("on", "off", "off")
+
+
+def test_buffer_restarts_only_after_latest_exit(service):
+    person(service, "new")
+    person(service, "end")
+    advance(service, 110)
+    person(service, "new")
+    advance(service, 20)
+    person(service, "end")
+    advance(service, 119)
+    assert cycle(service) == ("on", "off", "off")
+    advance(service, 1)
+    assert cycle(service) == ("off", "off", "off")
+
+def test_reversed_stair_path_and_stationary_motion(service):
+    for x, y in [(.23,.21), (.22,.35), (.22,.58), (.21,.61), (.21,.60)]:
+        step(service, "DemoA", x, y)
+        advance(service, 1)
+    assert cycle(service) == ("on", "off", "off")
+
+
+def test_path_in_one_live_message_and_actual_arrival_extends_buffer(service):
+    now = service.test_now
+    service.presence.handle_event(dict(type="update", after=dict(camera="DemoA",
+        label="person", id="climbing", false_positive=False, top_score=.9,
+        current_zones=["zone_a"], frame_time=now, box=[45, 20, 145, 200],
+        path_data=[[[.2,.67],now-2], [[.2,.32],now]])), source="websocket")
+    assert cycle(service) == ("on", "on", "off")
+    step(service, "DemoA", .2, .25, oid="climbing", kind="end")
+    advance(service, 10)
+    step(service, "DemoB", .33, .61)
+    advance(service, 5)
+    step(service, "DemoB", .33, .61, kind="end")
+    advance(service, 106)
+    assert cycle(service) == ("off", "on", "off")
+    advance(service, 14)
+    assert cycle(service) == ("off", "off", "off")
+
+
+def test_restart_keeps_only_remaining_time(service):
+    person(service, "new")
+    person(service, "end")
+    advance(service, 70)
+    assert cycle(service) == ("on", "off", "off")
+    advance(service, 20)
+    service.presence.last_view.clear()
+    service.buffer_deadlines = service._saved_buffers()
+    assert service.cycle(refresh_sources=False)["person_buffer_seconds"] == {"lower": 30, "upper": 0, "entrance": 0}
+    advance(service, 30)
+    assert cycle(service) == ("off", "off", "off")
+
+def test_bright_route_skips_tracking_for_stream_and_rest(service, monkeypatch):
+    for k, c in service.cfg.cameras.items():
+        service.readings[k] = reading(c.slightly_bright_threshold)
+    assert cycle(service) == ("off", "off", "off")
+    monkeypatch.setattr(service.presence.tracks, "observe", lambda *a, **kw: pytest.fail("tracked"))
+    step(service, "DemoA", .23, .62)
+    now = service.test_now
+    track = dict(id="t", camera="DemoA", zones=["zone_a"],
+                 data=dict(top_score=.9, path_data=[[[.23,.62],now-1], [[.18,.34],now-.1]]))
+    service.presence.apply_rest_events("DemoA", "zone_a", [track], now)
+    assert cycle(service) == ("off", "off", "off")
+    assert not service.presence.tracks.points
+
+
+def test_prediction_only_lights_dark_destination_and_cannot_replay(service):
+    service.readings["DemoA"] = reading(.01)
+    cycle(service)
+    step(service, "DemoA", .21, .70)
+    advance(service, 1)
+    step(service, "DemoA", .19, .35)
+    assert cycle(service) == ("off", "on", "off")
+    advance(service, 3)
+    service.readings["DemoB_upper"] = reading(.25)
+    assert cycle(service) == ("off", "off", "off")
+    assert not service.presence.predictions
+    assert not service.presence.tracks.points
+    advance(service, 2)
+    service.readings["DemoB_upper"] = reading(.01)
+    assert cycle(service) == ("off", "off", "off")
+    now = service.test_now
+    track = dict(id="old", camera="DemoA", zones=["zone_a"],
+                 data=dict(top_score=.9, path_data=[[[.23,.62],now-2], [[.18,.34],now-.1]]))
+    service.presence.apply_rest_events("DemoA", "zone_a", [track], now)
+    assert cycle(service) == ("off", "off", "off")
+
+
+def test_recovery_clears_buffer_even_if_another_view_is_dark(service):
+    person(service, "new")
+    assert cycle(service) == ("on", "off", "off")
+    person(service, "end")
+    advance(service, 3)
+    service.readings["DemoA"] = reading(.2)
+    assert cycle(service) == ("off", "off", "off")
+    advance(service, 3)
+    service.readings["DemoA"] = reading(.001)
+    assert cycle(service) == ("off", "off", "off")
+
+
+def test_stale_light_blocks_tracking_and_turn_on(service, monkeypatch):
+    service.test_now += 14
+    monkeypatch.setattr(service.presence.tracks, "observe", lambda *a, **kw: pytest.fail("tracked"))
+    step(service, "DemoA", .21, .70)
+    assert cycle(service) == ("off", "off", "off")
+    assert not service.presence.target_windows
+
+
+def test_forecast_cannot_extinguish_a_dim_backlit_stair(service, monkeypatch):
+    monkeypatch.setattr(service.estimator.models["DemoA"], "predict",
+                        lambda *_: (.008, .004))
+    step(service, "DemoA", .21, .70)
+    assert cycle(service) == ("on", "off", "off")
+    advance(service, 3)
+    service.readings["DemoA"] = reading(.063)
+    assert cycle(service) == ("on", "off", "off")
+
+
+def test_entrance_measurements_are_labelled_by_its_own_switch(service, monkeypatch):
+    for method in ["_refresh_relays", "_refresh_solar", "_refresh_outdoor", "_refresh_light"]:
+        monkeypatch.setattr(service, method, lambda now: None)
+    monkeypatch.setattr(service.presence, "poll_rest", lambda **kw: None)
+    service.stairs.state = service.zone_c.state = "on"
+    service.cycle()
+    store = service.estimator.store
+    assert [r[1] for r in store.training_rows("DemoEntry", 0)] == [.65]
+    assert not store.training_rows("DemoA", 0)
+
+
+def test_bright_at_night_blocks_all_people_and_releases_all_relays(service):
+    for c in (service.controller, service.controller_upper, service.controller_entry):
+        c.localtime = lambda t: SimpleNamespace(tm_hour=23, tm_min=0)
+    service.entrance_reading = reading(.01)
+    person(service, "new")
+    step(service, "DemoC", .65, .78)
+    assert cycle(service) == ("on", "on", "on")
+    advance(service, 3)
+    service.readings = {cam: reading(.95) for cam in service.cfg.cameras}
+    service.entrance_reading = reading(.95)
+    assert cycle(service) == ("off", "off", "off")
+    assert not service.presence.target_windows

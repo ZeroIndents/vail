@@ -98,11 +98,14 @@ class Telemetry:
         self._config("sensor", "staircase_presence_source", "Staircase Presence Source",
                      "{{ value_json.presence_source }}", "mdi:access-point")
         self._config("binary_sensor", "staircase_camera_dark", "Staircase Camera Dark",
-                     "{{ 'ON' if value_json.mode == 'DARK' else 'OFF' }}", "mdi:weather-night")
+                     "{{ 'ON' if 'DARK' in value_json.levels.values() or "
+                     "'VERY_DARK' in value_json.levels.values() else 'OFF' }}", "mdi:weather-night")
         self._config("binary_sensor", "staircase_light_fault", "Staircase Light Fault",
                      "{{ 'ON' if value_json.fault else 'OFF' }}", "mdi:alert-octagon", "problem")
         for cam_id, cam_name in self.cameras.items():
             s = slug(cam_id)
+            self._config("sensor", f"staircase_{s}_level", f"{cam_name} Light Level",
+                         f"{{{{ value_json.levels['{cam_id}'] }}}}", "mdi:brightness-6")
             self._config("sensor", f"staircase_{s}_luma", f"{cam_name} Luma",
                          f"{{{{ value_json.luma_{s} }}}}", "mdi:brightness-5")
             self._config("sensor", f"staircase_{s}_ambient", f"{cam_name} Ambient (lights off)",

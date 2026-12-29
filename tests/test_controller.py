@@ -24,14 +24,17 @@ def inp(now, cams, relay=OFF, known=True, occupied=False, since=float("inf"), su
 
 
 def ctl(hour=12, minute=0, **kw):
+    # Existing hold-based daytime policies remain available for older configs.
+    kw.setdefault("occupancy_hold", 120)
+    kw.setdefault("event_policy", False)
     return Controller(localtime=clock(hour, minute), **kw)
 
 
 # ------------------------------------------------------------------ night
 
 @pytest.mark.parametrize("hour,minute,night", [
-    (12, 0, False), (20, 0, True), (3, 0, True), (17, 29, False), (17, 30, True),
-    (6, 14, True), (6, 15, False), (0, 0, True),
+    (12, 0, False), (20, 0, True), (3, 0, True), (17, 59, False), (18, 0, True),
+    (5, 59, True), (6, 0, False), (0, 0, True),
 ])
 def test_night_by_clock(hour, minute, night):
     d = ctl(hour, minute).decide(inp(T0, 0.9))
@@ -41,7 +44,7 @@ def test_night_by_clock(hour, minute, night):
         assert d.mode == "NIGHT"
 
 
-@pytest.mark.parametrize("sun,night", [(-5.0, True), (0.0, True), (0.1, False), (30.0, False), (None, False)])
+@pytest.mark.parametrize("sun,night", [(-5.0, False), (0.0, False), (0.1, False), (30.0, False), (None, False)])
 def test_night_by_sun_at_noon(sun, night):
     d = ctl().decide(inp(T0, 0.9, sun=sun))
     assert d.is_night is night
@@ -109,6 +112,62 @@ def test_no_camera_but_person_held_is_on():
 def test_no_camera_and_blind_is_on():
     d = ctl().decide(inp(T0, None, known=False))
     assert (d.mode, d.desired) == ("DETECTOR_BLIND", ON)
+
+
+# ------------------------------------------------ darkness or person only
+
+def test_night_beats_darkness_or_person_only():
+    c = ctl(22, 0, darkness_or_person_only=True, entrance_rule="dark_or_person")
+    d = c.decide(Inputs(
+        now=T0, cameras={"A": cam(0.0)}, presence_known=True, occupied_now=False,
+        seconds_since_person=float("inf"), relay_state=OFF, sun_elevation=-2.0,
+        sky_luma=0.10, ground_luma=0.08,
+    ))
+    assert d.desired == ON and d.mode == "NIGHT"
+    assert d.entrance_desired == ON
+
+
+def test_darkness_or_person_only_night_person_is_on():
+    c = ctl(22, 0, darkness_or_person_only=True, entrance_rule="dark_or_person")
+    d = c.decide(Inputs(
+        now=T0, cameras={"A": cam(0.0)}, presence_known=True, occupied_now=True,
+        seconds_since_person=0.0, relay_state=OFF, sun_elevation=-2.0,
+        sky_luma=0.10, ground_luma=0.08,
+    ))
+    assert d.desired == ON and d.mode == "NIGHT"
+    assert d.entrance_desired == ON
+
+
+def test_darkness_or_person_only_absolute_darkness_is_on():
+    c = ctl(12, 0, darkness_or_person_only=True, entrance_rule="dark_or_person")
+    d = c.decide(Inputs(
+        now=T0, cameras={"A": cam(0.0)}, presence_known=True, occupied_now=False,
+        seconds_since_person=float("inf"), relay_state=OFF, sun_elevation=-20.0,
+        sky_luma=0.01, ground_luma=0.01,
+    ))
+    assert d.desired == ON and d.mode == "DARK"
+    assert d.entrance_desired == ON
+
+
+def test_darkness_or_person_only_day_person_is_on():
+    c = ctl(12, 0, darkness_or_person_only=True, entrance_rule="dark_or_person")
+    d = c.decide(Inputs(
+        now=T0, cameras={"A": cam(0.2)}, presence_known=True, occupied_now=True,
+        seconds_since_person=0.0, relay_state=OFF, sun_elevation=45.0,
+        sky_luma=0.25, ground_luma=0.25,
+    ))
+    assert d.desired == ON and d.mode == "OCCUPANCY"
+    assert d.entrance_desired == ON
+
+
+def test_darkness_or_person_only_manual_override_respected():
+    c = ctl(12, 0, darkness_or_person_only=True, entrance_rule="dark_or_person")
+    d = c.decide(Inputs(
+        now=T0, cameras={"A": cam(0.0)}, presence_known=True, occupied_now=True,
+        seconds_since_person=0.0, relay_state=OFF, sun_elevation=-20.0,
+        sky_luma=0.01, ground_luma=0.01, manual_change_at=T0 - 10,
+    ))
+    assert (d.mode, d.desired) == ("MANUAL", KEEP)
 
 
 # ------------------------------------------------------------------- dark
@@ -395,3 +454,25 @@ def test_guarded_daylight_reset(failure):
     assert c.decide(daylight_input(181, relay_state=OFF, **failure)).desired == ON
     assert c.decide(daylight_input(182)).desired == ON
     assert c.decide(daylight_input(370)).desired == ON  # unobserved gap
+
+
+@pytest.mark.parametrize("hour", [0, 6, 12, 18, 23])
+@pytest.mark.parametrize("ambient,level,eligible", [
+    (0, "VERY_DARK", True), (.09, "VERY_DARK", True), (.10, "DARK", True),
+    (.18, "DARK", True), (.20, "DIM", True), (.23999, "DIM", True),
+    (.24, "SLIGHTLY_BRIGHT", False), (.2999, "SLIGHTLY_BRIGHT", False),
+    (.30, "BRIGHT", False), (1, "BRIGHT", False),
+    (None, "NONE", False), (float("nan"), "NONE", False),
+])
+def test_event_requires_low_light_and_demand_at_any_hour(hour, ambient, level, eligible):
+    c = Controller(localtime=clock(hour), occupancy_hold=120)
+    assert c.decide(inp(T0, ambient)).desired == OFF
+    assert c.decide(inp(T0+300, ambient)).desired == OFF
+    for request in [dict(occupied=True), dict(since=119), {}]:
+        i = inp(T0+301, ambient, relay=ON, **request)
+        if not request:
+            i.prediction = dict(at=T0+300, direction="up", camera="other")
+        d = c.decide(i)
+        assert d.levels == {"A": level}
+        assert d.desired == (ON if eligible else OFF)
+    assert c.decide(inp(T0+500, ambient, relay=ON, since=120)).desired == OFF

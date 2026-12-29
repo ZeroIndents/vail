@@ -42,7 +42,7 @@ def poly_mean(frame, poly):
 
 def ha_day(cfg, hdr, start, end):
     base = f"{cfg.ha_url}/api/history/period/{(start - dt.timedelta(hours=1)).isoformat()}"
-    ents = [cfg.staircase_entity] + ([cfg.solar_entity] if cfg.solar_entity else [])
+    ents = [e for e in (cfg.staircase_entity, cfg.staircase_upper_entity, cfg.entrance_entity, cfg.solar_entity) if e]
     r = requests.get(base, headers=hdr, timeout=60, params={
         "end_time": end.isoformat(), "filter_entity_id": ",".join(ents), "minimal_response": ""})
     r.raise_for_status()
@@ -94,7 +94,16 @@ def main():
     s = requests.Session()
     meter = LightMeter(cfg.frigate_url)
     store = None if a.no_write else SampleStore(os.path.join(cfg.data_dir, "ambient.db"))
-    cams = list(cfg.cameras) + ([cfg.outdoor_camera] if cfg.outdoor_camera else [])
+    views = {k: (c.camera_id, c.stair_polygon,
+                 cfg.staircase_upper_entity if k in cfg.staircase_upper_cameras else cfg.staircase_entity)
+             for k, c in cfg.cameras.items()}
+    entry = cfg.entrance_camera
+    if entry and cfg.entrance_entity:
+        views[entry.camera_id] = (entry.camera_id, entry.light_polygon, cfg.entrance_entity)
+    # Keep the sky and ground cache separate from the entrance polygon, even
+    # when all three measurements share one camera.
+    reference = "__outdoor_reference__"
+    cams = list(views) + ([reference] if cfg.outdoor_camera else [])
     today = dt.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
     now = time.time()
     rows = []  # (ts, cam, luma, relay, near, cond)
@@ -111,13 +120,12 @@ def main():
                                  dt.datetime.fromtimestamp(t1 + 1800).astimezone())
         except Exception as e:
             print("  HA history failed:", e); continue
-        relay = series.get(cfg.staircase_entity, [])
-        relay_t = [x[0] for x in relay]
         pv = [(t, float(v)) for t, v in series.get(cfg.solar_entity, []) if v not in ("unknown", "unavailable")]
         lumas = {}  # cam -> list of (ts, value) value float or (sky, ground)
         for cam in cams:
+            source = cfg.outdoor_camera if cam == reference else views[cam][0]
             try:
-                r = retry(lambda: s.get(f"{cfg.frigate_url}/api/{cam}/recordings", params={"after": int(t0), "before": int(t1)}, timeout=30))
+                r = retry(lambda: s.get(f"{cfg.frigate_url}/api/{source}/recordings", params={"after": int(t0), "before": int(t1)}, timeout=30))
                 segs = r.json() if r.status_code == 200 else []
             except Exception as e:
                 print(f"  {cam}: recordings list failed {e}"); segs = []
@@ -131,18 +139,18 @@ def main():
                 i = bisect.bisect_left(starts, slot)
                 if i < len(starts) and starts[i] < nxt:
                     ts = int(starts[i]) + 1
-                    key = f"{cam}|{ts}"
+                    key = f"{cam}|{source}|{ts}"
                     val = cache.get(key)
                     if val is None:
                         try:
-                            fr = fetch_frame(s, cfg.frigate_url, cam, ts)
+                            fr = fetch_frame(s, cfg.frigate_url, source, ts)
                         except Exception:
                             fr = None
                         if fr is not None:
-                            if cam == cfg.outdoor_camera:
+                            if cam == reference:
                                 val = [poly_mean(fr, cfg.outdoor_sky), poly_mean(fr, cfg.outdoor_ground)]
                             else:
-                                m = meter.measure_frame(cam, fr, cfg.cameras[cam].stair_polygon)
+                                m = meter.measure_frame(cam, fr, views[cam][1])
                                 val = [m.luma] if m else None
                             if val:
                                 cache[key] = val
@@ -154,12 +162,14 @@ def main():
                 slot = nxt
             print(f"  {cam}: {got} frames, {fail} failed", flush=True)
             json.dump(cache, open(cache_path, "w"))
-        out_l = lumas.get(cfg.outdoor_camera, [])
+        out_l = lumas.get(reference, [])
         out_t = [x[0] for x in out_l]
-        for cam in cfg.cameras:
+        for cam, (_, _, switch) in views.items():
+            relay = series.get(switch, [])
+            relay_t = [x[0] for x in relay]
             for ts, val in lumas.get(cam, []):
                 lr = last_before(relay, ts)
-                if lr is None:
+                if lr is None or lr[1] not in ("on", "off"):
                     continue
                 rel_on = lr[1] == "on"
                 near = any(abs(ts - relay[j][0]) <= 30 for j in range(max(0, bisect.bisect_left(relay_t, ts) - 1), min(len(relay), bisect.bisect_left(relay_t, ts) + 1)))
@@ -188,7 +198,7 @@ def main():
     # summary
     lines = []
     P = lines.append
-    for cam in cfg.cameras:
+    for cam in views:
         cr = [r for r in rows if r[1] == cam and not r[4]]
         P(f"== {cam}  (rows {len(cr)}: OFF {sum(not r[3] for r in cr)}, ON {sum(r[3] for r in cr)})")
         P("hour  nOFF  medOFF  nON  medON  gain(ON-OFF)")

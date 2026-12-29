@@ -317,3 +317,20 @@ def test_paired_luma_interpolation_and_extrapolation():
 def test_small_training_window_limits_boosting(trained):
     assert trained.metrics["max_iter"] == 100
     assert trained.median_model.max_iter == trained.quantile_model.max_iter == 100
+
+
+def test_cold_forecast_cannot_create_a_low_light_request(tmp_path, monkeypatch):
+    e = AmbientEstimator({"cam": .1}, str(tmp_path), cutoffs={"cam": .2})
+    monkeypatch.setattr(e.models["cam"], "predict", lambda *_: (.01, .005))
+    assert e.estimate("cam", T, .4, True, {}).ambient == pytest.approx(.3)
+    e.store.close()
+
+
+def test_automatic_switch_excludes_samples_on_both_sides(tmp_path):
+    e = AmbientEstimator({"cam": .1}, str(tmp_path))
+    for offset in [-31, -30, -1]:
+        e.store.add_sample(T+offset, "cam", .1, False, False, {})
+    e.transition(T, True)
+    assert [row[0] for row in e.store.training_rows("cam", 0)] == [T-31]
+    assert e.near_transition(T+29)
+    e.store.close()
