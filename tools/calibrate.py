@@ -20,7 +20,7 @@ def main():
     tiles = []
     for cam, cs in cfg.cameras.items():
         try:
-            r = requests.get(f"{cfg.frigate_url}/api/{cam}/latest.jpg", timeout=15)
+            r = requests.get(f"{cfg.frigate_url}/api/{cs.camera_id}/latest.jpg", timeout=15)
             r.raise_for_status()
             img = Image.open(io.BytesIO(r.content)).convert("RGB")
         except Exception as e:
@@ -51,7 +51,7 @@ def main():
         while time.time() < end:
             parts = []
             for cam, cs in cfg.cameras.items():
-                rd = m.read(cam, cs.stair_polygon)
+                rd = m.read(cs.camera_id, cs.stair_polygon)
                 parts.append(f"{cam}={rd.luma:.3f}" if rd else f"{cam}=None({m.last_error.get(cam,'')})")
             print(time.strftime("%H:%M:%S"), "  ".join(parts), flush=True)
             time.sleep(2)

@@ -27,10 +27,16 @@ def variant(tmp_path, mutate):
 def test_repo_config_loads():
     s = settings.load(CONFIG)
     assert s.ha_token == "x"
-    assert set(s.cameras) == {"DemoA", "DemoB", "DemoC"}
+    assert set(s.cameras) == {"DemoA", "DemoB_lower", "DemoB_upper", "DemoC"}
     assert s.cameras["DemoA"].zone == "zone_a"
-    assert s.evening_on_min == 17 * 60 + 30 and s.morning_off_min == 6 * 60 + 15
-    assert s.entrance_rule == "night_only"
+    assert s.evening_on_min == 18 * 60 and s.morning_off_min == 6 * 60
+    assert s.entrance_camera.camera_id == "DemoEntry"
+    assert s.occupancy_hold_seconds == 120
+    assert s.entrance_rule == "ambient_person"
+    assert s.darkness_or_person_only is False
+    assert s.staircase_entity == "switch.demo_output_1"
+    assert s.staircase_upper_entity == "switch.demo_output_0"
+    assert s.entrance_entity == "switch.demo_entrance"
 
 
 def test_variant_roundtrip_loads(tmp_path):
@@ -90,7 +96,7 @@ def test_slug():
 
 def test_duplicate_zone_names(tmp_path):
     def m(r):
-        r["cameras"]["DemoB"]["zone"] = r["cameras"]["DemoA"]["zone"]
+        r["cameras"]["DemoC"]["zone"] = r["cameras"]["DemoA"]["zone"]
     with pytest.raises(ConfigError, match="unique"):
         settings.load(variant(tmp_path, m))
 
@@ -137,3 +143,12 @@ def test_min_person_score_above_one(tmp_path):
 def test_quantile_must_be_below_half(tmp_path, q):
     with pytest.raises(ConfigError):
         settings.load(variant(tmp_path, lambda r: r["ml"].update(quantile=q)))
+
+@pytest.mark.parametrize("field", ["very_dark_threshold", "bright_threshold"])
+@pytest.mark.parametrize("entry", [False, True])
+def test_strict_threshold_order(tmp_path, field, entry):
+    def mutate(raw):
+        view = raw["entrance_camera"] if entry else raw["cameras"]["DemoA"]
+        view[field] = view["dark_threshold"]
+    with pytest.raises(ConfigError, match="very_bright"):
+        settings.load(variant(tmp_path, mutate))

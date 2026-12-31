@@ -29,7 +29,8 @@ Two learners, per camera:
 * relay OFF: ambient = measured luma (exact).
 * relay ON:  ambient = measured - learned gain. While the gain learner is cold and the
   model has passed validation, the model's median caps it, which makes switching off
-  conservative. A model is accepted only with enough distinct days, a whole-day holdout
+  conservative. With a configured cutoff, forecasts cannot change eligibility.
+  A model is accepted only with enough distinct days, a whole-day holdout
   MAE under ``max_mae`` and a sane quantile coverage.
 """
 
@@ -137,12 +138,14 @@ class SampleStore:
                  conditions.get("ground_luma")),
             )
 
-    def mark_near_transition(self, start: float, end: float) -> None:
-        """Exclude samples around a relay change seen late (manual switching)."""
+    def mark_near_transition(self, start: float, end: float, cameras=None) -> None:
+        """Exclude only samples from views served by the relay that changed."""
+        sql = "UPDATE samples SET near_transition=1 WHERE ts BETWEEN ? AND ?"
         with self._lock, self._db:
-            self._db.execute(
-                "UPDATE samples SET near_transition=1 WHERE ts BETWEEN ? AND ?", (start, end)
-            )
+            if cameras is None:
+                self._db.execute(sql, (start, end))
+            else:
+                self._db.executemany(sql + " AND camera=?", [(start, end, c) for c in cameras])
 
     def add_decision(self, ts: float, mode: str, desired: str, relay: str, command: Optional[str],
                      reason: str, presence_known: bool, occupied: bool,
@@ -332,7 +335,7 @@ class AmbientRegressor:
             self.metrics = {**self.metrics, "last_attempt": status, **extra}
             return dict(self.metrics)
 
-    def train(self, rows: List[Tuple], min_samples: int) -> Dict[str, object]:
+    def train(self, rows: List[Tuple], min_samples: int, cutoff: Optional[float] = None) -> Dict[str, object]:
         from sklearn.ensemble import HistGradientBoostingRegressor
         from threadpoolctl import threadpool_limits
 
@@ -367,7 +370,8 @@ class AmbientRegressor:
             quant = HistGradientBoostingRegressor(loss="quantile", quantile=self.quantile, **params)
             median.fit(X[~hold], y[~hold])
             quant.fit(X[~hold], y[~hold])
-            holdout_mae = float(np.mean(np.abs(median.predict(X[hold]) - y[hold])))
+            predicted = median.predict(X[hold])
+            holdout_mae = float(np.mean(np.abs(predicted - y[hold])))
             coverage = float(np.mean(quant.predict(X[hold]) >= y[hold]))
             lo, hi = self.COVERAGE_RANGE
             accepted = holdout_mae <= self.max_mae and lo <= coverage <= hi
@@ -380,6 +384,14 @@ class AmbientRegressor:
                 "days": len(unique_days),
                 "holdout_days": n_hold,
             }
+            if cutoff is not None:
+                low = y[hold] < cutoff
+                below = predicted < cutoff
+                result.update(
+                    cutoff=cutoff, low_light_rows=int(low.sum()),
+                    missed_low=int(np.sum(low & ~below)),
+                    false_low=int(np.sum(~low & below)),
+                )
             if not accepted:
                 return self._set_status("rejected (holdout MAE or quantile coverage)", **{
                     "rejected_metrics": result})
@@ -429,33 +441,46 @@ class AmbientEstimate:
 
 class AmbientEstimator:
     def __init__(self, cameras: Dict[str, float], data_dir: str, quantile: float = 0.2,
-                 max_mae: float = 0.04):
+                 max_mae: float = 0.04, *, model_dir: Optional[str] = None,
+                 cutoffs: Optional[Dict[str, float]] = None):
         """``cameras`` maps camera id -> initial bulb gain."""
-        os.makedirs(data_dir, exist_ok=True)
+        self.cutoffs = cutoffs or {}
+        model_dir = model_dir or data_dir
+        os.makedirs(model_dir, exist_ok=True)
         self.store = SampleStore(os.path.join(data_dir, "ambient.db"))
         self.gains = {
             cam: BulbGainLearner(g, os.path.join(data_dir, f"gain_{cam}.json"))
             for cam, g in cameras.items()
         }
         self.models = {
-            cam: AmbientRegressor(cam, os.path.join(data_dir, f"ambient_{cam}.joblib"),
+            cam: AmbientRegressor(cam, os.path.join(model_dir, f"ambient_{cam}.joblib"),
                                   quantile, max_mae)
             for cam in cameras
         }
         self.last_transition = 0.0
+        self.transitions = {}
 
-    def transition(self, ts: float, turned_on: bool, learn: bool = True) -> None:
+    def transition(self, ts: float, turned_on: bool, learn: bool = True,
+                   cameras: Optional[List[str]] = None) -> None:
         """Record a relay change. ``learn=False`` for changes detected late (manual
-        switching seen by polling), whose exact time is unknown."""
+        switching seen by polling), whose exact time is unknown. If ``cameras`` is
+        given, only those cameras' gain learners record this transition."""
         self.last_transition = ts
-        for learner in self.gains.values():
+        targets = self.gains.keys() if cameras is None else cameras
+        self.store.mark_near_transition(ts - TRANSITION_GUARD, ts, targets)
+        for cam in targets:
+            self.transitions[cam] = ts
+            learner = self.gains.get(cam)
+            if learner is None:
+                continue
             if learn:
                 learner.transition(ts, turned_on)
             else:
                 learner.cancel()
 
-    def near_transition(self, ts: float) -> bool:
-        return ts - self.last_transition < TRANSITION_GUARD
+    def near_transition(self, ts: float, camera: Optional[str] = None) -> bool:
+        last = self.last_transition if camera is None else self.transitions.get(camera, -math.inf)
+        return ts - last < TRANSITION_GUARD
 
     def estimate(self, camera: str, ts: float, luma: float, relay_on: bool,
                  conditions: Dict[str, Optional[float]]) -> AmbientEstimate:
@@ -476,7 +501,10 @@ class AmbientEstimator:
         if prediction is None:
             return AmbientEstimate(ambient=direct, source="gain", measured=luma, gain=gain)
         median, low = prediction
-        if learner.learned:
+        # A low MAE alone does not guarantee reliable low-light detection.
+        # A forecast must never move a lit view across the switching threshold.
+        cutoff = self.cutoffs.get(camera)
+        if learner.learned or (cutoff is not None and (direct < cutoff) != (median < cutoff)):
             return AmbientEstimate(ambient=direct, source="gain", measured=luma, gain=gain,
                                    model_median=median, model_low=low)
         return AmbientEstimate(ambient=min(direct, max(0.0, median)), source="gain+model",
@@ -484,7 +512,8 @@ class AmbientEstimator:
 
     def retrain(self, since_days: float, min_samples: int) -> Dict[str, object]:
         since = time.time() - since_days * 86400
-        return {cam: model.train(self.store.training_rows(cam, since), min_samples)
+        return {cam: model.train(self.store.training_rows(cam, since), min_samples,
+                                 self.cutoffs.get(cam))
                 for cam, model in self.models.items()}
 
     def info(self) -> Dict[str, object]:

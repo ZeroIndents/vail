@@ -32,7 +32,7 @@ def main():
             for _try in range(6):
                 try:
                     r = requests.get(f"{cfg.frigate_url}/api/events", timeout=30,
-                                     params={"cameras": cam, "labels": "person", "limit": 500, "after": int(after)})
+                                     params={"cameras": cs.camera_id, "labels": "person", "limit": 500, "after": int(after)})
                     break
                 except (requests.ConnectionError, requests.Timeout):
                     if _try == 5:

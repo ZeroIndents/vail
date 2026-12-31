@@ -59,7 +59,9 @@ class Collector:
         self.status_file = self.data_dir / "monitor-status.json"
         self.entities = {
             entity: name for entity, name in (
-                (config.staircase_entity, "Staircase"), (config.entrance_entity, "Entrance"),
+                (config.staircase_entity, "Lower"),
+                (config.staircase_upper_entity, "Upper"),
+                (config.entrance_entity, "Entrance"),
             ) if entity
         }
         self.db = sqlite3.connect((self.data_dir / "ambient.db").as_uri() + "?mode=ro",
@@ -97,12 +99,12 @@ class Collector:
             detections = decision.get("detections", [])
             if detections:
                 self.last_detection = detections[-1]
-            for name, prefix in (("Staircase", ""), ("Entrance", "entrance_")):
+            for name, prefix in (("Lower", ""), ("Upper", "upper_"), ("Entrance", "entrance_")):
                 started = decision.get(prefix + "command_started_at")
                 if started is None:
                     continue
                 detection = detections[-1] if (
-                    name == "Staircase" and decision.get("mode") == "OCCUPANCY" and detections
+                    decision.get(prefix + "mode") == "OCCUPANCY" and detections
                 ) else None
                 self.commands[name] = {
                     "started_at": started, "target": decision[prefix + "desired"],
@@ -213,7 +215,7 @@ def recent_events(path, limit):
                                                        f"{cmd['target'].upper()} in {seconds(delay)}"))
                 elif kind == "decision":
                     d = event["decision"]
-                    commands = [value for key in ("command", "entrance_command") if (value := d.get(key))]
+                    commands = [value for key in ("command", "upper_command", "entrance_command") if (value := d.get(key))]
                     if d.get("detections") or commands:
                         label = ", ".join(hit["camera"] for hit in d.get("detections", [])) or "—"
                         when = d.get("decided_at", d.get("timestamp"))
@@ -221,7 +223,7 @@ def recent_events(path, limit):
                         levels = d.get("levels", {})
                         floor_levels = " ".join(
                             f"{floor}:{levels.get(camera, '—')}" for floor, camera in (
-                                ("G", "DemoA"), ("2", "DemoB"), ("3", "DemoC"),
+                                ("G", "DemoA"), ("2L", "DemoB_lower"), ("2U", "DemoB_upper"), ("3", "DemoC"),
                             )
                         )
                         lines.append((when, f"{label} | {floor_levels} | "
@@ -244,13 +246,18 @@ def frame(config, data_dir):
     border = "+" + "-" * max(0, width - 2) + "+"
     output = [border, f" STAIRCASE MONITOR  {display_time(now, True)}"
               f"     Controller age {seconds(controller_age)}     HA {'LIVE' if ha_live else 'STALE'}",
-              border, " Camera                  Light       Measured    Ambient      Ambient source"]
-    for camera, camera_cfg in config.cameras.items():
+              border, " Camera                  Light                Measured    Ambient      Ambient source"]
+    views = {cam: c.name for cam, c in config.cameras.items()}
+    if config.entrance_camera:
+        views[config.entrance_camera.camera_id] = config.entrance_name
+    for camera, name in views.items():
         key = settings.slug(camera)
         level = controller.get("levels", {}).get(camera, "—")
         measured = controller.get("luma_" + key)
         ambient = controller.get("ambient_" + key)
-        output.append(f" {camera_cfg.name[:23]:23} {level:9} "
+        if ambient is not None:
+            ambient = round(ambient, 5)
+        output.append(f" {name[:23]:23} {level.replace('_', ' ').capitalize():16} "
                       f"{str(measured) if measured is not None else '—':>10} "
                       f"{str(ambient) if ambient is not None else '—':>10}   "
                       f"{controller.get('ambient_source_' + key) or '—'}")
@@ -263,9 +270,15 @@ def frame(config, data_dir):
                       f"V3 received {display_time(last['received_at'], True)}    frame→v3 {seconds(delivery)}")
     else:
         output.append(" Person    Waiting for a confirmed stair-zone event")
-    output.append(f" Decision  {controller.get('mode', '—')}  {controller.get('reason', 'Waiting for controller')}")
+    output.append(f" Lower     {controller.get('mode', '—')}  {controller.get('reason', 'Waiting for controller')}")
+    if config.staircase_upper_entity:
+        output.append(f" Upper     {controller.get('upper_mode', '—')}  {controller.get('upper_reason', 'Waiting for controller')}")
+    if config.entrance_entity:
+        output.append(f" Entrance  {controller.get('entrance_mode', '—')}  {controller.get('entrance_reason', '')}")
     for name, prefix, entity in (
-        ("Staircase", "", config.staircase_entity), ("Entrance", "entrance_", config.entrance_entity),
+        ("Lower", "", config.staircase_entity),
+        ("Upper", "upper_", config.staircase_upper_entity),
+        ("Entrance", "entrance_", config.entrance_entity),
     ):
         if not entity:
             continue
