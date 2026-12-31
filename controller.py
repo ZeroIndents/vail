@@ -73,6 +73,7 @@ class Inputs:
 
     prediction: Optional[dict] = None
     accepted_view: Optional[str] = None
+    restart_after: float = 0.0
     detection_live: bool = False
     sky_luma: Optional[float] = None
     ground_luma: Optional[float] = None
@@ -351,6 +352,12 @@ class Controller:
 
         def result(desired, mode, reason):
             return Decision(desired, mode, reason, OFF, False, levels)
+
+        if inp.relay_state not in (ON, OFF):
+            return result(KEEP, "RELAY_UNKNOWN", "Waiting for Home Assistant relay state")
+        if (inp.relay_state == OFF and inp.accepted_view and inp.now < inp.restart_after):
+            left = inp.restart_after - inp.now
+            return result(KEEP, "COOLDOWN", f"Recently switched off, checking again in {left:.1f}s")
 
         # A lamp can make its own meter read bright. Only a previously
         # admitted request on an already-lit circuit may bypass the gate.

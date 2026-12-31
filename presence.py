@@ -75,7 +75,8 @@ class PresenceSnapshot:
     views_now: list[str] = field(default_factory=list)
     seconds_by_view: Dict[str, float] = field(default_factory=dict)
     predictions: dict = field(default_factory=dict)
-    event_ids: dict = field(default_factory=dict)
+    tracks_by_view: dict = field(default_factory=dict)
+    departures: tuple = ()
 
     def as_dict(self) -> dict:
         since = self.seconds_since_last
@@ -112,7 +113,7 @@ class PresenceTracker:
         self.pending_routes = {}
         self.target_windows = {}
         self.last_view = {}
-        self.event_ids = {}
+        self._departures = deque(maxlen=256)
         self.predictions = {}
         self.default_view = {c.camera_id: name for name, c in (views or {}).items()
                              if c.person_box is None}
@@ -427,7 +428,6 @@ class PresenceTracker:
             else:
                 view = self._view(camera, box=after.get("box"))
                 self.last_view[view] = now
-                self.event_ids[view] = obj_id
                 new_detection = self._predict(camera, obj_id, after, now)
                 if obj_id not in cam.stream_ids or view != cam.views.get(obj_id):
                     departed = cam.views.get(obj_id)
@@ -442,7 +442,8 @@ class PresenceTracker:
                     })
                 cam.active_ids[obj_id] = now
                 cam.last_seen = now
-            if departed:
+            if departed and departed != cam.views.get(obj_id):
+                self._departures.append((departed, obj_id, now))
                 self.last_view[departed] = now
             changed = cam.occupied() != before or (
                 departed is not None and departed not in cam.views.values()
@@ -541,7 +542,8 @@ class PresenceTracker:
         with self.lock:
             cam = self.cameras[camera]
             before = cam.occupied()
-            previous_views = set(cam.views.values())
+            previous_tracks = dict(cam.views)
+            previous_views = set(previous_tracks.values())
             predicted = False
             cam.websocket_outside = {
                 oid: updated for oid, updated in cam.websocket_outside.items()
@@ -573,7 +575,6 @@ class PresenceTracker:
                         if obj_id not in cam.stream_ids or not self.websocket_connected:
                             view = self._view(camera, data=e.get("data"))
                             cam.views[obj_id] = view
-                            self.event_ids[view] = obj_id
                         predicted |= self._predict(camera, obj_id, e.get("data") or {}, now, rest=True)
                         cam.active_ids[obj_id] = now
                         cam.last_seen = now
@@ -582,6 +583,9 @@ class PresenceTracker:
             for oid in cam.views.keys() - cam.active_ids.keys():
                 self.tracks.forget(camera, oid)
                 del cam.views[oid]
+            for oid, view in previous_tracks.items():
+                if cam.views.get(oid) != view:
+                    self._departures.append((view, oid, now))
             current_views = set(cam.views.values())
             for view in previous_views | current_views:
                 self.last_view[view] = now
@@ -606,13 +610,16 @@ class PresenceTracker:
                     cam.zone_count = 0
                 cam.views = {k: v for k, v in cam.views.items() if k in cam.active_ids}
             now_cams = [c for c, cam in self.cameras.items() if cam.occupied()]
-            views = set()
+            tracks = {}
             for camera in now_cams:
                 cam = self.cameras[camera]
                 if cam.views:
-                    views.update(cam.views.values())
+                    for oid, view in cam.views.items():
+                        tracks.setdefault(view, []).append(oid)
                 else:
-                    views.add(self.default_view.get(camera, camera))
+                    # A count-only MQTT report has no Frigate thumbnail.
+                    tracks[self.default_view.get(camera, camera)] = [None]
+            views = set(tracks)
             for view in views:
                 self.last_view[view] = now
             last = max((cam.last_seen for cam in self.cameras.values()), default=0.0)
@@ -632,8 +639,10 @@ class PresenceTracker:
             else:
                 known, reason = False, "detector unreachable (MQTT and REST)"
             detections = list(self._detections) if consume_detections else []
+            departures = tuple(self._departures) if consume_detections else ()
             if consume_detections:
                 self._detections.clear()
+                self._departures.clear()
             return PresenceSnapshot(
                 known=known,
                 occupied_now=bool(now_cams),
@@ -644,5 +653,5 @@ class PresenceTracker:
                 detections=detections,
                 seconds_by_view={view: max(0.0, now - ts) for view, ts in self.last_view.items()},
                 predictions=dict(self.predictions),
-                event_ids=dict(self.event_ids),
+                tracks_by_view=tracks, departures=departures,
             )

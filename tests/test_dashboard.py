@@ -64,3 +64,15 @@ def test_menu_installer_is_idempotent(tmp_path):
     install(portal)
     install(portal)
     assert portal.read_text() == LINK + '\n' + old
+
+
+def test_no_guess_when_current_command_lacks_an_event_reference():
+    data = dict(command="turned on", mode="OCCUPANCY", command_events={},
+                person_cameras=["DemoA"])
+    item, = web.commands(1, 1, data)
+    assert web.public_item(item)["image"] is None
+
+
+def test_relay_unknown_sets_dashboard_warning(app):
+    (app.folder / "controller-status.json").write_text(json.dumps({"upper_mode": "RELAY_UNKNOWN"}))
+    assert app.live()["fault"]

@@ -99,6 +99,10 @@ class Relay:
         self.state = new_state
         return self.state
 
+    @property
+    def reliable_state(self) -> str:
+        return self.state if self.state in (ON, OFF) and not self.last_error else "unknown"
+
     def in_cooldown(self) -> bool:
         return self.clock() - self.last_command_at < self.cooldown
 

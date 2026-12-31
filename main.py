@@ -41,6 +41,7 @@ from light_meter import LightMeter, Reading
 from presence import NEVER, PresenceTracker
 from relay import Relay
 from solar_anchor import SolarAnchor, SolarAnchorState
+from view_requests import ViewRequests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_EVERY = 60.0
@@ -59,6 +60,7 @@ class Service:
         self.running = True
         self.status_file = Path(cfg.data_dir) / "controller-status.json"
         self.request_ids = {}
+        self.restart_after = {}
         self.buffer_deadlines = {} if dry_run else self._saved_buffers()
 
         self.meter = LightMeter(cfg.frigate_url, cfg.frigate_timeout, cfg.snapshot_height)
@@ -77,6 +79,10 @@ class Service:
         self.meters = dict(cfg.cameras)
         if cfg.entrance_camera and cfg.entrance_entity:
             self.meters[cfg.entrance_camera.camera_id] = cfg.entrance_camera
+        self.requests = {view: ViewRequests() for view in self.meters}
+        for view, oid in self.request_ids.items():
+            if view in self.requests and self.buffer_deadlines.get(view, 0) > time.time():
+                self.requests[view].admitted.add(oid)
         self.estimator = AmbientEstimator(
             {cam: c.initial_bulb_gain for cam, c in self.meters.items()},
             cfg.data_dir, cfg.quantile, cfg.max_mae,
@@ -158,6 +164,8 @@ class Service:
             if status.get("dry_run") or not 0 <= now - saved < hold:
                 return {}
             self.request_ids = status.get("request_ids", {})
+            self.restart_after = {name: until for name, until in status.get("restart_after", {}).items()
+                                  if now < until <= saved + self.cfg.command_cooldown_seconds + 1}
             return {view: saved + seconds
                     for view, seconds in status["view_buffer_seconds"].items()
                     if 0 < seconds <= hold}
@@ -288,6 +296,7 @@ class Service:
         levels: Dict[str, CameraLevel] = {}
         estimates = {}
         fresh_until = {}
+        samples = {}
         for cam, c in self.meters.items():
             reading = self.entrance_reading if cam == self.entry_view else self.readings.get(cam)
             if reading is not None:
@@ -309,6 +318,7 @@ class Service:
                 est = self.estimator.estimate(cam, reading.timestamp, reading.luma, relay_on, conditions)
                 self._ambient(cam, est, relay_on, conditions["sun_elevation"])
                 self._estimates[cam] = (reading.timestamp, est)
+            samples[cam] = self._estimates[cam][0]
             estimates[cam] = est
             levels[cam] = CameraLevel.from_config(est.ambient, c)
             if refresh_sources:
@@ -339,7 +349,6 @@ class Service:
             else:
                 self.eligible_since.pop(view, None)
 
-
         # Match the event and the brightness in the same area before combining
         # requests for a shared relay. A forecourt arrival can also pre-light
         # the ground steps, subject to the ground steps' own meter.
@@ -350,51 +359,44 @@ class Service:
 
         def circuit_activity(name, views):
             occupied, age, forecast, remaining = False, NEVER, None, 0
-            last_deadline = 0
+            best = (False, 0)
             for view in views:
                 sources = [view]
                 if (view in self.lower_cameras and self.cfg.cameras[view].doorway_polygon
                         and self.entry_view):
                     sources.append(self.entry_view)
 
-                # Brightness gates admission only. While this request is live,
-                # lamp glare, a forecast or a missing frame cannot revoke it.
-                deadline = self.buffer_deadlines.get(view, 0)
-                lit = any(r.state == ON for r in self.camera_relays[view])
-                continuing = lit and deadline > now
-                eligible = view in self.eligible_since or not self.controller.event_policy
-                source = min(sources, key=lambda v: (v not in snap.views_now,
-                                                     snap.seconds_by_view.get(v, NEVER)))
-                present = source in snap.views_now
-                since = snap.seconds_by_view.get(source, NEVER)
-                seen = now if present else now - since
-                event = predictions.get(view)
                 if not self.controller.event_policy:
-                    age = min(age, since)
-                    occupied |= present
-                if continuing or (eligible and (present or seen >= self.eligible_since.get(view, 0))):
-                    occupied |= present
-                    if seen + hold >= deadline and (present or since < hold):
-                        deadline = seen + hold
-                        self.request_ids[view] = snap.event_ids.get(source)
-                elif not eligible and not lit:
-                    # Never start a new cycle from a stale timer on an unlit relay.
+                    occupied |= any(source in snap.views_now for source in sources)
+                    age = min(age, *(snap.seconds_by_view.get(source, NEVER) for source in sources))
+                    continue
+                event = predictions.get(view)
+                present, deadline, owner = self.requests[view].update(
+                    snapshot=snap, sources=sources, eligible_since=self.eligible_since.get(view),
+                    sample=samples.get(view), now=now, hold=hold,
+                    relay_off=all(r.reliable_state == OFF for r in self.camera_relays[view]),
+                    deadline=self.buffer_deadlines.get(view, 0), owner=self.request_ids.get(view),
+                    prediction=event)
+                # If an arrival was shorter than the minimum-off interval,
+                # don't start a 120-second buffer on an already empty flight.
+                if name in self.restart_after and not present and not event:
                     deadline = 0
-                if event and event["at"] + hold > deadline:
-                    deadline = event["at"] + hold
-                    self.request_ids[view] = event.get("event_id")
+                occupied |= present
                 if event and (not forecast or event["at"] > forecast["at"]):
                     forecast = event
-                if deadline and deadline >= last_deadline:
-                    last_deadline = deadline
-                    command_events[name] = self.request_ids.get(view)
+                # Prioritise a live qualifying person over a simultaneous
+                # exit or prediction on a sibling view of this circuit.
+                if (present, deadline) > best:
+                    best = (present, deadline)
+                    command_events[name] = owner
+                    if deadline > now:
+                        accepted[name] = view
                 if deadline > now:
                     self.buffer_deadlines[view] = deadline
+                    self.request_ids[view] = owner
                     left = deadline - now
-                    if left > remaining:
-                        accepted[name] = view
-                        remaining = left
-                    if not event or deadline > event["at"] + hold:
+                    remaining = max(remaining, left)
+                    if present or not event or deadline > event["at"] + hold:
                         age = min(age, max(0, hold - left))
                     view_buffers[view] = round(left, 1)
                 else:
@@ -426,7 +428,8 @@ class Service:
             prediction=lower_prediction,
             seconds_since_person=lower_since,
             accepted_view=accepted.get("lower"),
-            relay_state=self.stairs.state,
+            restart_after=self.restart_after.get("lower", 0),
+            relay_state=self.stairs.reliable_state,
             sun_elevation=self.solar.sun_elevation if solar_ok else None,
             manual_change_at=None if self.dry_run else self.stairs.manual_change_at,
         ))
@@ -453,7 +456,8 @@ class Service:
                 seconds_since_person=upper_since,
                 prediction=upper_prediction,
                 accepted_view=accepted.get("upper"),
-                relay_state=self.zone_c.state,
+                restart_after=self.restart_after.get("upper", 0),
+                relay_state=self.zone_c.reliable_state,
                 sun_elevation=self.solar.sun_elevation if solar_ok else None,
                 manual_change_at=None if self.dry_run else self.zone_c.manual_change_at,
             ))
@@ -482,10 +486,17 @@ class Service:
                     now=now, cameras={self.entry_view: levels[self.entry_view]},
                     presence_known=snap.known, occupied_now=occupied,
                     seconds_since_person=since, accepted_view=accepted.get("entrance"),
-                    relay_state=self.entrance.state))
+                    restart_after=self.restart_after.get("entrance", 0),
+                    relay_state=self.entrance.reliable_state))
                 entrance_desired = entry_decision.desired
             entrance_cmd = self._actuate(self.entrance, entrance_desired, now,
                                          learn=bool(self.entry_view), cameras=[self.entry_view])
+
+        for name, cmd in (("lower", command), ("upper", upper_cmd), ("entrance", entrance_cmd)):
+            if cmd == "turned off" and self.cfg.command_cooldown_seconds > 0:
+                self.restart_after[name] = time.time() + self.cfg.command_cooldown_seconds
+            elif self.restart_after.get(name, 0) <= now or cmd == "turned on":
+                self.restart_after.pop(name, None)
 
         payload = self._payload(now, decision, snap, estimates, command, entrance_cmd)
         payload["entrance_desired"] = entrance_desired
@@ -510,9 +521,12 @@ class Service:
             "view_buffer_seconds": view_buffers,
             "accepted_views": accepted,
             "request_ids": dict(self.request_ids),
-            "command_events": {name: oid for name, oid in command_events.items()
-                               if oid and not decision.is_night and {"lower": command, "upper": upper_cmd,
-                                           "entrance": entrance_cmd}[name]},
+            "restart_after": dict(self.restart_after),
+            "command_events": {
+                name: command_events[name]
+                for name, cmd in (("lower", command), ("upper", upper_cmd), ("entrance", entrance_cmd))
+                if cmd and not decision.is_night and command_events.get(name)
+            },
             "detection_live": detection_live,
             "decided_at": decided_at,
             "return_probability_30s": probability,
@@ -565,7 +579,10 @@ class Service:
                  occupied: bool = False, cameras: Optional[list] = None) -> Optional[str]:
         if desired not in (ON, OFF) or desired == relay.state:
             return None
-        # Successful event edges may reverse immediately. Failed calls still back off.
+        # Never attempt a blind OFF, even for legacy policies. The clock
+        # may still request overnight ON when the state is unknown.
+        if desired == OFF and relay.reliable_state != ON:
+            return None
         immediate = (occupied or self.controller.event_policy
                      or self.controller.is_night(now, None))
         if relay.in_cooldown() and (not immediate or relay.last_error or relay.fault):
@@ -704,6 +721,12 @@ class Service:
             except Exception as exc:  # one bad cycle must not kill the daemon
                 log(f"cycle error: {exc!r}")
             remaining = max(0.0, next_refresh - time.monotonic())
+            # Re-evaluate at the end of a minimum-off interval even when
+            # that falls between regular camera refreshes.
+            now = time.time()
+            for until in self.restart_after.values():
+                if until > now:
+                    remaining = min(remaining, until - now)
             self.presence.wake.wait(timeout=remaining)
 
     def start(self) -> None:

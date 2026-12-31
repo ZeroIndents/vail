@@ -476,3 +476,165 @@ def test_batched_path_keeps_intermediate_approach(service):
                                                     [[.38,.33],now-.2]]))
     service.presence.apply_rest_events("DemoA", "zone_a", [track], now)
     assert cycle(service)[1] == "on"
+
+
+@pytest.mark.parametrize("error", ["unknown", "unavailable", "timeout"])
+def test_relay_status_loss_preserves_admission_and_never_sends_off(service, error):
+    step(service, "DemoA", .22, .6)
+    assert cycle(service)[0] == "on"
+    if error == "timeout":
+        service.stairs.last_error = error
+    else:
+        service.stairs.state = error
+    advance(service, 10)
+    data = service.cycle(refresh_sources=False)
+    assert data["command"] is None and data["desired"] == "keep"
+    assert data["mode"] == "RELAY_UNKNOWN"
+    assert data["person_buffer_seconds"]["lower"] == 120
+    service.stairs.state = "on"
+    service.stairs.last_error = ""
+    advance(service, 2)
+    service.readings["DemoA"] = reading(.95)
+    assert cycle(service)[0] == "on"
+    step(service, "DemoA", .22, .6, kind="end")
+    advance(service, 119)
+    assert cycle(service)[0] == "on"
+    advance(service, 1)
+    assert cycle(service)[0] == "off"
+
+
+def test_relay_loss_during_exit_does_not_revoke_remaining_timer(service):
+    step(service, "DemoC", .22, .6)
+    assert cycle(service)[1] == "on"
+    service.zone_c.state = "unavailable"
+    step(service, "DemoC", .22, .6, kind="end")
+    advance(service, 35)
+    data = service.cycle(refresh_sources=False)
+    assert data["upper_command"] is None
+    assert data["person_buffer_seconds"]["upper"] == 85
+    service.zone_c.state = "on"
+    advance(service, 84)
+    assert cycle(service)[1] == "on"
+    advance(service, 1)
+    assert cycle(service)[1] == "off"
+
+
+def test_bright_new_person_cannot_inherit_another_tracks_hold(service):
+    step(service, "DemoA", .22, .6, oid="first")
+    assert cycle(service)[0] == "on"
+    step(service, "DemoA", .22, .6, oid="first", kind="end")
+    cycle(service)
+    advance(service, 110)
+    service.readings["DemoA"] = reading(.95)
+    step(service, "DemoA", .22, .6, oid="second")
+    data = service.cycle(refresh_sources=False)
+    assert data["person_buffer_seconds"]["lower"] == 10
+    assert data["request_ids"]["DemoA"] == "first"
+    step(service, "DemoA", .22, .6, oid="second", kind="end")
+    advance(service, 10)
+    data = service.cycle(refresh_sources=False)
+    assert data["command"] == "turned off"
+    assert data["command_events"] == {"lower": "first"}
+
+
+def test_bright_arrival_requires_two_independent_low_frames(service):
+    service.readings["DemoA"] = reading(.01)
+    step(service, "DemoA", .22, .6)
+    assert cycle(service)[0] == "off"
+    advance(service, 12)
+    service.readings["DemoA"] = reading(.00409)
+    for _ in range(5):
+        assert cycle(service)[0] == "off"
+    advance(service, 2)
+    service.readings["DemoA"] = reading(.0041)
+    assert cycle(service)[0] == "off"
+    advance(service, 2)
+    service.readings["DemoA"] = reading(.003)
+    assert cycle(service)[0] == "off"
+    advance(service, 2)
+    assert cycle(service)[0] == "on"
+
+
+def test_reactivation_waits_only_for_remaining_cooldown(service):
+    step(service, "DemoA", .22, .6, oid="first")
+    assert cycle(service)[0] == "on"
+    step(service, "DemoA", .22, .6, oid="first", kind="end")
+    advance(service, 120)
+    assert cycle(service)[0] == "off"
+    advance(service, 1)
+    step(service, "DemoA", .22, .6, oid="second")
+    data = service.cycle(refresh_sources=False)
+    assert data["command"] is None and data["mode"] == "COOLDOWN"
+    assert not data["command_events"]
+    service.restart_after.clear()
+    service.buffer_deadlines = service._saved_buffers()
+    advance(service, 3)
+    assert cycle(service)[0] == "off"
+    advance(service, 1)
+    data = service.cycle(refresh_sources=False)
+    assert data["command_events"] == {"lower": "second"}
+    assert data["command"] == "turned on"
+
+
+def test_night_priority_over_cooldown_and_missing_relay_state(service):
+    service.restart_after["lower"] = service.test_now + 5
+    service.zone_c.state = "unavailable"
+    set_clock(service, 18, 0)
+    assert cycle(service) == ("on", "on", "on")
+
+
+def test_exit_before_snapshot_does_not_steal_active_person_thumbnail(service):
+    step(service, "DemoA", .22, .6, oid="A")
+    step(service, "DemoA", .22, .6, oid="B")
+    step(service, "DemoA", .22, .6, oid="B", kind="end")
+    data = service.cycle(refresh_sources=False)
+    assert data["command_events"] == {"lower": "A"}
+
+
+def test_multiple_admitted_people_keep_individual_ownership(service):
+    step(service, "DemoA", .22, .6, oid="A")
+    step(service, "DemoA", .22, .6, oid="B")
+    assert service.cycle(refresh_sources=False)["command_events"] == {"lower": "A"}
+    advance(service, 5)
+    service.readings["DemoA"] = reading(.95)
+    step(service, "DemoA", .22, .6, oid="A", kind="end")
+    assert service.cycle(refresh_sources=False)["request_ids"]["DemoA"] == "B"
+    advance(service, 125)
+    assert cycle(service)[0] == "on"
+    step(service, "DemoA", .22, .6, oid="B", kind="end")
+    advance(service, 120)
+    data = service.cycle(refresh_sources=False)
+    assert data["command"] == "turned off" and data["command_events"] == {"lower": "B"}
+
+
+def test_rest_multi_person_exit_keeps_remaining_track(service):
+    def tracks(*ids):
+        service.presence.apply_rest_events("DemoA", "zone_a",
+            [dict(id=oid, camera="DemoA", zones=["zone_a"], data=dict(top_score=.9))
+             for oid in ids], service.test_now)
+    tracks("A", "B")
+    advance(service, 11)
+    tracks("A")
+    assert service.cycle(refresh_sources=False)["command_events"] == {"lower": "A"}
+
+
+def test_visit_entirely_during_cooldown_cannot_switch_on_after_exit(service):
+    service.restart_after["lower"] = service.test_now + 5
+    step(service, "DemoA", .22, .6)
+    assert cycle(service)[0] == "off"
+    advance(service, 2)
+    step(service, "DemoA", .22, .6, kind="end")
+    advance(service, 3)
+    assert cycle(service)[0] == "off"
+    advance(service, 3)
+    assert cycle(service)[0] == "off"
+
+
+def test_simultaneous_exit_and_arrival_on_shared_relay(service):
+    step(service, "DemoA", .22, .6, oid="leaving")
+    step(service, "DemoA", .22, .6, oid="leaving", kind="end")
+    step(service, "DemoB", .65, .4, oid="arriving")
+    data = service.cycle(refresh_sources=False)
+    assert data["mode"] == "OCCUPANCY"
+    assert data["accepted_views"]["lower"] == "DemoB_lower"
+    assert data["command_events"] == {"lower": "arriving"}

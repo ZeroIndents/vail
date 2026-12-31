@@ -45,7 +45,7 @@ def commands(row, ts, data):
         camera = None
         # Before event references were logged, only offer a time match for
         # an unambiguous source. Never attribute an unrelated recent image.
-        if action == "on" and not event:
+        if action == "on" and "command_events" not in data:
             if mode == "OCCUPANCY" and len(data.get("person_cameras", [])) == 1:
                 camera = data["person_cameras"][0]
             elif mode == "PREDICTED":
@@ -133,7 +133,8 @@ class Dashboard:
         return dict(now=time.time(), timestamp=d.get("timestamp"), circuits=circuits,
                     people=d.get("person_views", []), levels=levels, counts=self.counts,
                     energy=self.energy, ha=bool(online), detector=d.get("presence_known"),
-                    source=d.get("presence_source"), fault=bool(d.get("fault")),
+                    source=d.get("presence_source"),
+                    fault=bool(d.get("fault")) or any(c["mode"] == "RELAY_UNKNOWN" for c in circuits.values()),
                     missing=list(d.get("camera_errors", {})), sun=d.get("sun_elevation"),
                     pv=d.get("pv_watts"))
 
@@ -228,6 +229,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self.send(b"", "text/plain", 404)
             self.send(json.dumps(result, allow_nan=False).encode(), "application/json")
+        except (BrokenPipeError, ConnectionResetError):
+            # A client can navigate away while Frigate is returning a thumbnail.
+            return
         except (ValueError, OverflowError):
             self.send(b"", "text/plain", 400)
         except (sqlite3.Error, requests.RequestException, OSError, KeyError):
