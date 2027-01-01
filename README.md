@@ -36,6 +36,10 @@ For an isolated test installation, provide `HA_TOKEN` through your local secret 
 
 Maintain independent manual controls and emergency lighting. Camera and network failures can leave occupancy uncertain. This is experimental automation, not a life-safety system.
 
+## License
+
+Copyright © Gavin Joseph (ZeroIndents). VAIL is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party dependencies retain their own licenses.
+
 ## Contributing
 
 Include a synthetic event sequence and expected relay decisions with bug reports. Please do not upload personal recordings, live logs or credentials. Run the test suite before proposing changes.
