@@ -1,0 +1,12 @@
+# Runtime dependencies for the staircase lighting daemon (Python 3.10).
+# Install into the service venv:  venv/bin/python3 -m pip install -r requirements.txt
+numpy>=1.26
+pillow>=10.0
+requests>=2.31
+PyYAML>=6.0
+scikit-learn>=1.4
+joblib>=1.3
+scipy>=1.11
+paho-mqtt>=2.0
+threadpoolctl>=3.1
+websockets>=15.0

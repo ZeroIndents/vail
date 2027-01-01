@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VAIL • Building lighting</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="app.js"></script>
+</head>
+<body>
+<header><div class="bar">
+<a class="brand" href="./" aria-label="VAIL home"><svg viewBox="0 0 44 44" aria-hidden="true"><rect width="44" height="44" rx="12" fill="#123f38"/><path d="M7 34h10V24h10V14h10" fill="none" stroke="#d1f4ac" stroke-width="4"/><circle cx="13" cy="13" r="5" fill="#ffbd60"/></svg>VAIL</a>
+<nav><a href="#overview">Overview</a><a href="#history">Switch log</a></nav>
+<div id="health" role="status">Connecting</div>
+</div></header>
+<main>
+<div class="heading"><div><div class="eyebrow" id="date">TODAY</div><h1>Building lighting</h1></div><div class="clock" id="clock"></div></div>
+<div id="alerts" role="alert" hidden></div>
+<section id="overview">
+<div class="summary">
+<div class="hero">
+<div class="label">Estimated energy saved today</div>
+<div class="big"><span id="saved">—</span> <small>kWh</small></div>
+<div id="cost">Reading meters…</div>
+<div id="energy"></div>
+<details><summary>How savings are estimated</summary><p>For each stair circuit, we multiply the median nonzero power by its time off today and compare with leaving it on continuously. Consumption comes from Home Assistant. The entrance is excluded.</p><div id="meterInfo"></div></details>
+</div>
+<div class="activity panel">
+<div class="row"><div><div class="label">Person detections</div><strong id="hits">—</strong></div><div><div class="label">Lights switched on</div><strong id="starts">—</strong></div></div>
+<div id="chart"></div>
+<div class="muted">Hourly zone detections · One person may trigger several views.</div>
+</div>
+</div>
+<div class="subheading"><h2>Live circuits</h2><span id="present"></span></div>
+<div id="circuits"></div>
+<p class="muted schedule">All three lights stay on from 6 pm to 6 am IST. During the day, a person or approaching track can trigger lighting below Bright.</p>
+<div class="subheading"><h2>Light levels</h2><span>Daytime requests below Bright</span></div>
+<div class="panel" id="meters"></div>
+<div class="subheading"><h2>Recent person events</h2><a href="#history">Switch log ↗</a></div>
+<div id="gallery"></div>
+<p class="muted">Images come directly from Frigate on request. Older time matches are approximate. Unavailable or ambiguous images are omitted.</p>
+</section>
+<section id="history" hidden>
+<div class="subheading"><h2>Switch log</h2><button id="refresh">Refresh ↻</button></div>
+<div class="filters"><select id="circuit" aria-label="Filter circuit"><option value="">All circuits</option><option value="lower">Lower stairs</option><option value="upper">Upper stairs</option><option value="entrance">Entrance</option></select>
+<select id="action" aria-label="Filter action"><option value="">All commands</option><option value="on">Switched on</option><option value="off">Switched off</option><option value="failed">Failed</option></select>
+<span>All retained commands · up to 14 days · IST</span></div>
+<div class="panel" id="log"></div><button id="more" hidden>Load earlier commands</button>
+</section>
+<footer><span id="systems"></span><a href="/">Home Server ↗</a></footer>
+</main>
+</body></html>
