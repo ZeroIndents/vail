@@ -1,9 +1,9 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const names = {lower:'Lower stairs',upper:'Upper stairs',entrance:'Entrance',DemoA:'Ground steps',
- DemoB_lower:'Second-floor descent',DemoB_upper:'Second-floor landing','DemoC':'Third floor',DemoEntry:'Forecourt'};
+const names = {lower:'Lower stairs',upper:'Upper stairs',entrance:'Entrance',DemoA:'View A',
+ DemoB_lower:'View B lower',DemoB_upper:'View B upper',DemoC:'View C',DemoEntry:'Entry view'};
 const bands = ['VERY_DARK','DARK','MID','BRIGHT','VERY_BRIGHT'];
-const fmt = (ts, options) => new Date(ts*1000).toLocaleString('en-GB',{timeZone:'Asia/Kolkata', ...options});
+const fmt = (ts, options) => new Date(ts*1000).toLocaleString('en-GB',options);
 const clock = ts => fmt(ts,{hour:'2-digit',minute:'2-digit',second:'2-digit'});
 const day = ts => fmt(ts,{day:'numeric',month:'short'});
 const pretty = str => (str || 'Unknown').toLowerCase().replaceAll('_',' ').replace(/^./,x=>x.toUpperCase());
@@ -70,7 +70,7 @@ function render(d) {
  $('health').className=warnings.length?'':'ok';
  $('health').textContent=warnings.length?'Check':'Live';
  $('date').textContent=fmt(d.now,{weekday:'long',day:'numeric',month:'long',year:'numeric'});
- $('clock').textContent=d.timestamp?clock(d.timestamp)+' IST':'Waiting for data';
+ $('clock').textContent=d.timestamp?clock(d.timestamp)+' local':'Waiting for data';
  $('systems').textContent=[d.source || 'Detector offline','Sun '+fixed(d.sun,1)+'°','Solar '+fixed(d.pv,0)+' W'].join(' · ');
  energy(d.energy); activity(d.counts);
  $('present').textContent=!d.detector?'Presence unknown':d.people.length?'Occupied · '+d.people.map(label).join(', '):'No current detections';

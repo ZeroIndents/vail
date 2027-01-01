@@ -14,3 +14,4 @@ exports/
 *.mp4
 *.joblib
 *.local.yaml
+/config.yaml

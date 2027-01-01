@@ -11,7 +11,7 @@ from light_meter import Reading
 @pytest.fixture
 def service(tmp_path, monkeypatch):
     monkeypatch.setenv("HA_TOKEN", "test")
-    cfg = settings.load(Path(__file__).parents[1] / "config.yaml")
+    cfg = settings.load(Path(__file__).parents[1] / "config.example.yaml")
     cfg.data_dir = str(tmp_path)
     s = main.Service(cfg)
     s.test_now = main.time.time()

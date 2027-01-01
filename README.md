@@ -30,7 +30,7 @@ Run the full suite with `python -m pytest -q`. Tests cover the controller, dayli
 
 ## Adapting it to a building
 
-`config.yaml` is a **test fixture**, not an installation preset. Copy it to `site.local.yaml` and keep it untracked. Map your own Frigate sources, image dimensions, zones, paths, Home Assistant entities and schedule. Calibrate thresholds locally. Never commit tokens, footage, network details or your edited site layout.
+`config.example.yaml` is a **test fixture**, not an installation preset. Copy it to `site.local.yaml` and keep it untracked. Map your own Frigate sources, image dimensions, zones, paths, Home Assistant entities and schedule. Calibrate thresholds locally. Never commit tokens, footage, network details or your edited site layout.
 
 For an isolated test installation, provide `HA_TOKEN` through your local secret manager and use `python main.py site.local.yaml --dry-run --once`. Unlike the offline test, this can reach configured services. Leave MQTT disabled during evaluation. Review your installation before enabling writes; don't run a second controller against the same relays. Keep the dashboard private.
 

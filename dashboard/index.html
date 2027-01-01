@@ -33,7 +33,7 @@
 </div>
 <div class="subheading"><h2>Live circuits</h2><span id="present"></span></div>
 <div id="circuits"></div>
-<p class="muted schedule">All three lights stay on from 6 pm to 6 am IST. During the day, a person or approaching track can trigger lighting below Bright.</p>
+<p class="muted schedule">The controller uses its configured overnight schedule. During the day, a person or approaching track can trigger lighting below Bright.</p>
 <div class="subheading"><h2>Light levels</h2><span>Daytime requests below Bright</span></div>
 <div class="panel" id="meters"></div>
 <div class="subheading"><h2>Recent person events</h2><a href="#history">Switch log ↗</a></div>
@@ -44,7 +44,7 @@
 <div class="subheading"><h2>Switch log</h2><button id="refresh">Refresh ↻</button></div>
 <div class="filters"><select id="circuit" aria-label="Filter circuit"><option value="">All circuits</option><option value="lower">Lower stairs</option><option value="upper">Upper stairs</option><option value="entrance">Entrance</option></select>
 <select id="action" aria-label="Filter action"><option value="">All commands</option><option value="on">Switched on</option><option value="off">Switched off</option><option value="failed">Failed</option></select>
-<span>All retained commands · up to 14 days · IST</span></div>
+<span>All retained commands · up to 14 days · browser local time</span></div>
 <div class="panel" id="log"></div><button id="more" hidden>Load earlier commands</button>
 </section>
 <footer><span id="systems"></span><a href="/">Home Server ↗</a></footer>

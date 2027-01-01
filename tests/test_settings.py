@@ -7,7 +7,7 @@ import settings
 from settings import ConfigError
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG = os.path.join(REPO, "config.yaml")
+CONFIG = os.path.join(REPO, "config.example.yaml")
 
 
 @pytest.fixture(autouse=True)
